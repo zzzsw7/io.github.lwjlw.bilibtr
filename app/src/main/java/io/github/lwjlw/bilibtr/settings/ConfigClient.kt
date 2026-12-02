@@ -168,6 +168,7 @@ object ConfigClient {
                 appendLine("ball=${s.ball}")
                 appendLine("autopick=${s.autoPick}")
                 appendLine("toast=${s.toast}")
+                appendLine("p2p=${s.p2p}")
             }
             // 广播给所有在线进程
             var anyOk = false

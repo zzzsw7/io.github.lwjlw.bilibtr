@@ -46,6 +46,14 @@ data class BtrSettings(
      * （只在"真的卡了、并且真的换了节点"时才可能弹）。
      */
     val toast: Boolean = false,
+    /**
+     * **P2P 流是否也走代理**。默认 **false（保守）**。
+     *
+     * B站 有些视频用 `ijkp2p:` 包装的 .mp4 分发。关闭时整条放行、不加速，
+     * 换取稳定；打开后模块会剥掉 `ijkp2p:` 层，让内层 http 走代理，
+     * 绕开 P2P 直接享受多 CDN 加速。**副作用未知，仅供试验。**
+     */
+    val p2p: Boolean = false,
 ) {
     companion object {
         const val KEY_ENABLED = "enabled"
@@ -58,6 +66,7 @@ data class BtrSettings(
         const val KEY_BALL = "ball"
         const val KEY_AUTO_PICK = "autopick"
         const val KEY_TOAST = "toast"
+        const val KEY_P2P = "p2p"
     }
 }
 
@@ -72,6 +81,7 @@ fun BtrSettings.toBundle(): Bundle = Bundle().apply {
     putBoolean(BtrSettings.KEY_BALL, ball)
     putBoolean(BtrSettings.KEY_AUTO_PICK, autoPick)
     putBoolean(BtrSettings.KEY_TOAST, toast)
+    putBoolean(BtrSettings.KEY_P2P, p2p)
 }
 
 fun bundleToSettings(b: Bundle, fallback: BtrSettings): BtrSettings = BtrSettings(
@@ -85,4 +95,5 @@ fun bundleToSettings(b: Bundle, fallback: BtrSettings): BtrSettings = BtrSetting
     ball = b.getBoolean(BtrSettings.KEY_BALL, fallback.ball),
     autoPick = b.getBoolean(BtrSettings.KEY_AUTO_PICK, fallback.autoPick),
     toast = b.getBoolean(BtrSettings.KEY_TOAST, fallback.toast),
+    p2p = b.getBoolean(BtrSettings.KEY_P2P, fallback.p2p),
 )

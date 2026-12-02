@@ -242,6 +242,17 @@ fun SettingsScreen(activity: ComponentActivity) {
                         }
                         Switch(checked = s.toast, onCheckedChange = { update(s.copy(toast = it)) })
                     }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("P2P 流也走代理（试验）", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                if (s.p2p) "已开启：剥掉 ijkp2p 层，让 P2P 视频也走多 CDN 加速（可能不稳定）"
+                                else "已关闭（默认）：P2P 视频不加速，保证稳定播放",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        Switch(checked = s.p2p, onCheckedChange = { update(s.copy(p2p = it)) })
+                    }
                 }
             }
 

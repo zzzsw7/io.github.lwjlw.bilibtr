@@ -209,6 +209,10 @@ public final class ConfigServer {
                         ProxyConfig.autoPick() ? "true" : "false")).append('\n');
                 sb.append("toast=").append(LIVE.getOrDefault("toast",
                         ProxyConfig.toastEnabled() ? "true" : "false")).append('\n');
+                // P2P 开关：同 recon 的道理，不在 LIVE 里就沿用当前值，
+                // 免得界面推一次就把手工在 btr.conf 里改的值抹掉。
+                sb.append("p2p=").append(LIVE.getOrDefault("p2p",
+                        ProxyConfig.proxyP2p() ? "true" : "false")).append('\n');
                 // 侦察探针开关：**不在 LIVE 里就沿用当前值**。
                 // 不能写成 getOrDefault("recon","false")：那样手工设的 recon=1
                 // 会被下一次界面推送悄悄抹掉（这个文件是整体覆写的）。
