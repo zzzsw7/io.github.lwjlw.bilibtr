@@ -36,6 +36,26 @@ public final class UrlRewriter {
      */
     public static String proxyUrl(String original, String poolId) {
         if (original == null || original.length() < 16) return null;
+        // ★ 2026-12-02：**IJK 内部协议包装串整条放行，绝不改写**。
+        //
+        // 实测黑屏根因（B站 8.14.0 的 P2P 流）：
+        //   播放器给的串是
+        //     ijkio:cache:ffio:ijkhttphook:ijkp2p:http://upos-sz-302ppio.../xxx-1-448.mp4
+        //   rewriteText 用 indexOf("http") 扫描，**先命中了 `ijkhttphook` 里的 `http`**，
+        //   把 "httphook:ijkp2p:http://..." 整段当成 URL 去替换，结果变成
+        //     ijkio:cache:ffio:ijkhttp://127.0.0.1:20388/media?u=...
+        //   `ijkhttphook:` 被劈成 `ijk` + 代理地址 → 协议链断裂 → IJK 读不到任何数据 → 黑屏。
+        //
+        // 为什么不干脆改内层 http：`ijkp2p:` 层需要原始 CDN 地址做节点发现/打洞，
+        // 换成 127.0.0.1 会让 P2P 失效（等于把它降级成普通 HTTP）。
+        // 这类流交给 IJK 自己处理更稳妥——它们本来也不是多 CDN 加速的目标。
+        if (isIjkProtocolChain(original)) {
+            if (Recon.first("REWRITE:SKIP-IJK", Recon.sanitize(original))) {
+                Recon.note("REWRITE:SKIP-IJK",
+                        "IJK 协议串，跳过改写：" + Recon.clip(original, 80));
+            }
+            return null;
+        }
         // ★ 2026-12-01：先解包"我们的代理地址被换回 CDN 主机名"的形态（见 unwrapProxy）
         original = unwrapProxy(original);
         if (original == null || original.length() < 16) return null;
@@ -50,6 +70,53 @@ public final class UrlRewriter {
         return url;
     }
 
+    /**
+     * 是不是 IJK 的「协议包装串」。
+     *
+     * 形如：
+     * <pre>
+     *   ijkio:cache:ffio:ijkhttphook:ijkp2p:http://...
+     *   ijklivehook:http://...
+     *   ijklivehook:http://...
+     *   ijkdash
+     * </pre>
+     *
+     * 判据：**`http` 之前还带着 `ijk` 前缀链**。
+     * 单纯以 `http://` 开头的普通地址不算（那些正常走代理）。
+     */
+    static boolean isIjkProtocolChain(String s) {
+        if (s == null) return false;
+        int p = indexOfRealUrl(s, 0);
+        // 找不到 http(s) 起点 → 不是 URL 串；但形如 "ijkdash" 这种纯标识也放行
+        if (p < 0) return s.startsWith("ijk");
+        // http 前若含 "ijk"（例如 ijkhttphook / ijkp2p / ijklivehook），说明是包装串
+        return s.lastIndexOf("ijk", p) >= 0;
+    }
+
+    /**
+     * 从 [from] 开始找**真正的 URL 起点**（`http://` 或 `https://`），
+     * 且要求它前面不是字母数字（避免命中 `ijkhttphook` 里的 `http`）。
+     *
+     * @return 起点下标；没有则 -1
+     */
+    static int indexOfRealUrl(String s, int from) {
+        if (s == null) return -1;
+        int i = Math.max(0, from);
+        while (true) {
+            int p = s.indexOf("http", i);
+            if (p < 0) return -1;
+            // 必须是 http:// 或 https://
+            boolean ok = s.startsWith("http://", p) || s.startsWith("https://", p);
+            if (ok && p > 0) {
+                char prev = s.charAt(p - 1);
+                // 前一个字符是字母/数字 → 说明是某个单词的一部分（如 ijkhttphook）
+                if (Character.isLetterOrDigit(prev)) ok = false;
+            }
+            if (ok) return p;
+            i = p + 4;
+        }
+    }
+
     /** 一组 JSON 字符串（或任意文本）里的媒体 URL 全部替换。 */
     public static String rewriteText(String s) {
         return rewriteText(s, null);
@@ -57,7 +124,12 @@ public final class UrlRewriter {
 
     public static String rewriteText(String s, String poolId) {
         if (s == null || s.length() < 16) return s;
-        int p0 = s.indexOf("http");
+        // ★ 2026-12-02：整串是 IJK 协议包装时直接放行（见 proxyUrl 的说明）。
+        //   放在这里而不是只放 proxyUrl 里，是因为下面 indexOf("http") 的扫描
+        //   会先命中 `ijkhttphook` 里的 `http`，把协议链劈坏（黑屏根因）。
+        if (isIjkProtocolChain(s)) return s;
+
+        int p0 = indexOfRealUrl(s, 0);
         if (p0 < 0) return s;
 
         StringBuilder out = new StringBuilder(s.length() + 128);
@@ -65,7 +137,9 @@ public final class UrlRewriter {
         int n = s.length();
         boolean changed = false;
         while (i < n) {
-            int p = s.indexOf("http", i);
+            // ★ 用 indexOfRealUrl 而不是 indexOf("http")：
+            //   只有真正以 http:// / https:// 开头、且前面不是字母数字的位置才算 URL 起点。
+            int p = indexOfRealUrl(s, i);
             if (p < 0) break;
             out.append(s, i, p);
             int j = scanEnd(s, p);
