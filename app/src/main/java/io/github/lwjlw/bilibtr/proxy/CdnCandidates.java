@@ -147,8 +147,16 @@ public final class CdnCandidates {
     public static boolean isUnstableSource(String url) {
         String host = Recon.hostOf(url);
         if (host == null) return false;
+        // ① 302 分发型节点：永远不直接回 206
         if (host.contains("302ppio")) return true;
-        // Recon.hostOf 已去掉端口，这里回头在原始串的 authority 段里看有没有 ":"
+        // ② 纯 IP 直连（PCDN 边缘节点）——Range 支持与连通性都不稳。
+        //
+        // ⚠️ 2026-12-02 补：原先只判"authority 里带端口"（如 :4480），
+        //   实测还有一批**不带端口**的纯 IP：
+        //     [CDN:POOL] id=u 候选 18 个: 116.207.163.6, 116.207.163.6, ...
+        //   它们照样排在最前、照样黑屏。所以改成看"host 是不是 IP 字面量"。
+        if (isIpLiteral(host)) return true;
+        // ③ 带端口的（含域名带端口）
         int sp = url.indexOf("://");
         if (sp >= 0) {
             int hs = sp + 3;
@@ -158,10 +166,33 @@ public final class CdnCandidates {
                 if (c == '/' || c == '?' || c == '#') break;
                 pe++;
             }
-            String authority = url.substring(hs, pe);
-            if (authority.contains(":")) return true;   // 带端口的直连节点
+            if (url.substring(hs, pe).contains(":")) return true;
         }
         return false;
+    }
+
+    /** 是不是 IPv4 字面量（四段 0-255）。 */
+    static boolean isIpLiteral(String host) {
+        if (host == null || host.isEmpty()) return false;
+        int parts = 0;
+        int i = 0;
+        int n = host.length();
+        while (i <= n) {
+            int j = host.indexOf('.', i);
+            if (j < 0) j = n;
+            if (j == i) return false;
+            int v = 0;
+            for (int k = i; k < j; k++) {
+                char c = host.charAt(k);
+                if (c < '0' || c > '9') return false;
+                v = v * 10 + (c - '0');
+                if (v > 255) return false;
+            }
+            parts++;
+            if (j == n) break;
+            i = j + 1;
+        }
+        return parts == 4;
     }
 
     private static boolean containsHost(List<String> urls, String host) {
