@@ -68,8 +68,13 @@ public final class SpeedSession {
      * @param item    `IjkMediaPlayerItem`，速度/进度从这里取（可为 null）
      * @param tracker `IjkMediaPlayerTracker`，码率/错误从这里取（可为 null）
      */
+    /** 最近一次拿到过的 tracker。item 侧那条 hook 常常取不到（trackerOf 返回 null），
+     *  导致整段播放的码率、缓冲、卡顿全是 -1、btr-stall.txt 也不写 —— 用最后已知的顶上。 */
+    private static volatile java.lang.ref.WeakReference<Object> lastTrackerRef;
+
     public static void begin(String url, Object item, Object tracker) {
         try {
+            if (tracker != null) lastTrackerRef = new java.lang.ref.WeakReference<Object>(tracker);
             String san = Recon.sanitize(url);
             synchronized (LOCK) {
                 Session s = current;
@@ -195,6 +200,10 @@ public final class SpeedSession {
 
                 Object item = s.item;
                 Object tracker = s.tracker;
+                if (tracker == null) {
+                    java.lang.ref.WeakReference<Object> wr = lastTrackerRef;
+                    if (wr != null) tracker = wr.get();
+                }
                 if (item != null) {
                     // ★ 2026-12-02：`IjkMediaPlayerItem.getTcpSpeed()` 在 8.14.0 上的实现是：
                     //     if (mItem == null || !IjkMediaPlayer.msIjkserviceIsConnected) return 0;
