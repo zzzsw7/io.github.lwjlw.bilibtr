@@ -92,6 +92,28 @@ public final class RangeFetcher {
         return System.currentTimeMillis() < DEGRADED_UNTIL;
     }
 
+    /**
+     * 异常是否来自「客户端把连接关了」。
+     *
+     * <p>播放器切档位 / seek / 请求取消时会直接关闭 socket，
+     * 服务端 `write()` 就抛这些异常。它们不代表上游或模块有问题，
+     * 不应计入"连续失败"（否则会误触发降级）。</p>
+     */
+    static boolean isClientDisconnect(Throwable t) {
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            String m = c.getMessage();
+            if (m == null) continue;
+            String low = m.toLowerCase(java.util.Locale.US);
+            if (low.contains("broken pipe")
+                    || low.contains("socket closed")
+                    || low.contains("connection reset")
+                    || low.contains("connection abort")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void noteFail() {
         int n = CONSEC_FAIL.incrementAndGet();
         if (n >= DEGRADE_AFTER_FAILS && !degraded()) {
@@ -227,8 +249,27 @@ public final class RangeFetcher {
             noteOk();
             return STREAM_OK;
         } catch (Throwable t) {
-            noteFail();
-            Recon.note("PROXY:STREAM-ERR", String.valueOf(t) + " 已写 " + written + "B");
+            // ★ 2026-12-02：**客户端主动断开不算失败**。
+            //
+            // 实测 4K 场景 5 分钟内降级 5 次，全是误判：
+            //   16:47:20 [PROXY:STREAM-ERR] Broken pipe 已写 241473B
+            //   16:47:20 [PROXY:STREAM-ABORT#3] range=507311-1048575 回传中途失败
+            //   16:47:20 [STREAM:DEGRADE] 连续失败 3 次 → 降级
+            // 播放器在切档位/seek/请求取消时会直接关掉连接，`clientOut.write()`
+            // 就抛 Broken pipe —— 这是**正常行为**，不是上游有问题。
+            // 原实现一律 noteFail()，3 次就降级成单连接透传；
+            // 而降级后 40MB 的大块只能一条连接慢慢拉（实测 7 秒一块），
+            // 反而更卡、更容易再超时，形成恶性循环（声音也跟着停）。
+            //
+            // 判据：写了一半（written > 0）且异常是"对端关闭"类 → 客户端取消。
+            boolean clientGone = written > 0 && isClientDisconnect(t);
+            if (clientGone) {
+                Recon.note("PROXY:STREAM-CANCEL", "客户端取消（已写 " + written
+                        + "B）：" + t);
+            } else {
+                noteFail();
+                Recon.note("PROXY:STREAM-ERR", String.valueOf(t) + " 已写 " + written + "B");
+            }
             return written == 0 ? STREAM_NOT_STARTED : STREAM_ABORTED;
         } finally {
             c0.finish();
