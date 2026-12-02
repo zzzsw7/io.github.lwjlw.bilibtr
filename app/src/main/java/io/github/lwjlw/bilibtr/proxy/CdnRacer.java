@@ -78,6 +78,12 @@ public final class CdnRacer {
      * 否则切换后的下一个请求（毫秒级之后）就会因为"刚切过、不许再切"而退回锚点。
      */
     private static final long AUTO_TTL_MS = 60_000L;
+
+    /** 当前节点真实吞吐低于目标的这个比例，就认为"不够用"。 */
+    private static final double SLOW_RETEST_RATIO = 0.5;
+    /** 两次"慢速重测"的最小间隔。 */
+    private static final long SLOW_RETEST_GAP_MS = 60_000L;
+    private static volatile long slowRetestAt = 0L;
     /**
      * 最小驻留：切换后至少这么久不再评估切换。
      * 参考实现的血泪结论（DESIGN §3.6）：判据互斥 + 迟滞 + 驻留，
@@ -559,6 +565,8 @@ public final class CdnRacer {
                 return probePick;
             }
 
+            maybeRetestWhenSlow(current, anchor);
+
             double target = targetBps(current);
             Double anchorEma = EMA_REAL.get(anchor);
 
@@ -946,6 +954,36 @@ public final class CdnRacer {
      * @return 换过去的完整地址；null = 不需要换 / 不允许换
      * @param reason 这次决策的来源（"进视频" / "stall" / …），只用于日志与 Toast 文案
      */
+    /**
+     * **慢了一样要能自己重测。**
+     *
+     * <p>2026-12-02 加。播放器侧的卡顿计数在 8.14 上恒为 -1（实测 100 条快照全是
+     * "卡顿 -1 次/分"），所以 {@code StallWatcher} 那条链路永远不会触发 ——
+     * 结果就是"只在进视频时切一次，之后卡死了也不换"。</p>
+     *
+     * <p>这里改用**代理侧自己的证据**：当前节点的真实吞吐（{@link #EMA_REAL}）
+     * 长时间不到目标码率的一半 → 让 {@link AutoPicker} 重新测速选节点。
+     * 触发后 60 秒内不再重复，避免抖动。</p>
+     */
+    private static void maybeRetestWhenSlow(String current, String anchor) {
+        try {
+            if (!autoMode || pinHost != null || anchor == null) return;
+            long now = System.currentTimeMillis();
+            if (now - slowRetestAt < SLOW_RETEST_GAP_MS) return;
+            String cur = activeHost != null ? activeHost : anchor;
+            Double live = EMA_REAL.get(cur);
+            if (live == null || live <= 0) return;
+            double target = targetBps(current);
+            if (target <= 0) return;
+            if (live >= target * SLOW_RETEST_RATIO) return;
+            slowRetestAt = now;
+            Recon.note("CDN:SLOW-RETEST", "当前 " + shortHost(cur) + " 实测 " + kb(live)
+                    + " 不到目标 " + kb(target) + " 的一半 → 重新测速选节点");
+            AutoPicker.requestRound("slow");
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static String tryProbeSwitch(String current, String reason) {
         try {
             List<String> cands = lastCands;
@@ -959,6 +997,18 @@ public final class CdnRacer {
                 // 探测确认"现在这条路就是最快的" → 给这个决定续期。
                 // 不续期的话，TTL 一到就会掉回"锚点优先"分支、又切回锚点，变成 60 秒一次的横跳。
                 // （当前用的就是锚点时不续期：那会把"真实流量换节点"的判断也一起冻住。）
+                Double liveNow = EMA_REAL.get(best.host);
+                double tgtNow = targetBps(current);
+                if (liveNow != null && liveNow > 0 && tgtNow > 0
+                        && liveNow < tgtNow * SLOW_RETEST_RATIO) {
+                    if (Recon.first("CDN:AUTO-STALE", best.host)) {
+                        Recon.note("CDN:AUTO-STALE", "当前 " + shortHost(best.host) + " 实测 "
+                                + kb(liveNow) + " 不到目标 " + kb(tgtNow)
+                                + " 的一半 → 不再钉住它，放回去重新评估");
+                    }
+                    autoHost = null;
+                    return null;
+                }
                 if (!best.host.equals(anchor)) {
                     autoHost = best.host;
                     autoHostAt = System.currentTimeMillis();
