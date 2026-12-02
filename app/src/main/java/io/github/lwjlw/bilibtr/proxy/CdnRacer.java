@@ -517,7 +517,7 @@ public final class CdnRacer {
             // ⓪ **界面手动锁定**优先级最高
             String pin = pinHost;
             if (pin != null) {
-                String u = urlWithHost(cands, pin);
+                String u = urlWithHost(current, pin);
                 if (u != null) {
                     noteUsed(u, current);
                     pinApplied = true;
@@ -543,7 +543,7 @@ public final class CdnRacer {
             String auto = autoHost;
             if (auto != null) {
                 if (System.currentTimeMillis() - autoHostAt < AUTO_TTL_MS) {
-                    String au = urlWithHost(cands, auto);
+                    String au = urlWithHost(current, auto);
                     if (au != null) {
                         noteUsed(au, current);
                         return au;
@@ -553,7 +553,7 @@ public final class CdnRacer {
             }
 
             // ⓪.6 **自动测速的结论**：探测明确更快（≥1.2×）→ 换过去（用户要求：测速选最快）
-            String probePick = tryProbeSwitch(anchor, "自动测速");
+            String probePick = tryProbeSwitch(current, "自动测速");
             if (probePick != null) {
                 noteUsed(probePick, current);
                 return probePick;
@@ -585,14 +585,14 @@ public final class CdnRacer {
                         //   "刚切过、驻留期内不许再切" 而退回锚点 —— 变成 15 秒一次的来回横跳。
                         autoHost = best.host;
                         autoHostAt = System.currentTimeMillis();
-                        noteUsed(urlWithHost(cands, best.host), current);
+                        noteUsed(urlWithHost(current, best.host), current);
                         Recon.note("CDN:SWITCH", "锚点 " + shortHost(anchor) + "=" + kb(anchorEma)
                                 + " 不够（目标 " + kb(target) + "）→ 换 " + shortHost(best.host)
                                 + "=" + kb(best.bps) + "（真实实测 ≥" + SWITCH_MARGIN + "×）");
                         // 自动换节点都提示用户（同样受 `toast=` 开关与 5 秒限流约束）
                         ToastNotifier.show("BiliBTR：实测更快，已换到 " + shortHost(best.host)
                                 + "（原 " + shortHost(anchor) + "，" + kb(best.bps) + "）");
-                        return urlWithHost(cands, best.host);
+                        return urlWithHost(current, best.host);
                     }
                     if (Recon.first("CDN:HOLD", best.host)) {
                         Recon.note("CDN:HOLD", "本可换到 " + shortHost(best.host)
@@ -610,7 +610,7 @@ public final class CdnRacer {
             // ③ 锚点毫无实测数据 → 冷启动：才用探测结果
             Pick p = PROBE.get(key);
             if (p != null && !p.expired()) {
-                String u = urlWithHost(cands, p.host);
+                String u = urlWithHost(current, p.host);
                 if (u != null) {
                     if (!p.host.equals(anchor) && Recon.first("CDN:COLD", p.host)) {
                         Recon.note("CDN:COLD", "起播冷启动：探测优选 " + shortHost(p.host)
@@ -933,13 +933,14 @@ public final class CdnRacer {
      * @return 换过去的完整地址；null = 不需要换 / 不允许换
      * @param reason 这次决策的来源（"进视频" / "stall" / …），只用于日志与 Toast 文案
      */
-    private static String tryProbeSwitch(String anchor, String reason) {
+    private static String tryProbeSwitch(String current, String reason) {
         try {
             List<String> cands = lastCands;
             if (cands.size() < 2) return null;
             if (pinHost != null || !autoMode) return null;
             HostBps best = bestProbe(cands);
             if (best == null) return null;
+            String anchor = Recon.hostOf(current);
             String curHost = activeHost != null ? activeHost : anchor;
             if (curHost != null && curHost.equals(best.host)) {
                 // 探测确认"现在这条路就是最快的" → 给这个决定续期。
@@ -969,7 +970,7 @@ public final class CdnRacer {
                 }
                 return null;
             }
-            String u = urlWithHost(cands, best.host);
+            String u = urlWithHost(current, best.host);
             if (u == null) return null;
 
             markSwitch();
@@ -1007,12 +1008,12 @@ public final class CdnRacer {
     public static String selectByProbe(String reason) {
         String base = lastUrl;
         String anchor = base == null ? null : Recon.hostOf(base);
-        boolean switched = tryProbeSwitch(anchor, reason) != null;
+        boolean switched = tryProbeSwitch(base, reason) != null;
         if (!switched && Recon.first("AUTO:NO-SWITCH", reason)) {
             Recon.note("AUTO:NO-SWITCH", "本轮自动测速（" + reason
                     + "）没有换节点：当前 " + shortHost(activeHost) + " 已是最优或未达门槛");
         }
-        return switched ? urlWithHost(lastCands, autoHost) : null;
+        return switched ? urlWithHost(lastUrl, autoHost) : null;
     }
 
     /**
@@ -1022,7 +1023,7 @@ public final class CdnRacer {
      *
      * <p>实测：`autoHost` 被设成 `upos-sz-mirrorali`（自动测速选出的最快），
      * 但那条流的候选池里没有 mirrorali（测的是视频级 16 个，选路用的是流级 6 个），
-     * `urlWithHost(cands, auto)` 返回 null → `autoHost` 被清空 →
+     * `urlWithHost(current, auto)` 返回 null → `autoHost` 被清空 →
      * 后面的分支全部落到 `return current`，而 `current` 正是 playurl 给的
      * `upos-sz-302ppio` —— 它必然回 302/416 → 播放器一直等 → 黑屏。
      * 退出重进后拿到新的 playurl，才恢复正常。</p>
@@ -1245,15 +1246,24 @@ public final class CdnRacer {
         return String.join("|", hosts).toLowerCase(Locale.US);
     }
 
-    private static String urlWithHost(List<String> cands, String host) {
-        if (host == null) return null;
-        for (String u : cands) {
-            if (!host.equals(Recon.hostOf(u))) continue;
-            // 该节点对这个档位曾 416 → 不能选
-            if (isBadForQuality(u)) continue;
-            return u;
-        }
-        return null;
+    /**
+     * 把 `current` 换成指定 host，**path 与 query 原样保留**。
+     *
+     * <p>⚠️ 2026-12-02 重要修正：原实现是"从候选池里找匹配该 host 的 URL 直接返回"，
+     * 而候选池 `AltRegistry.get(id)` 是**视频级**的，混着 264/265/audio 各路流。
+     * 于是给音频换节点时经常返回**视频的 URL** → 播放器拿视频字节当音频解码
+     * → 声音直接消失。这也是"每次换节点后声音可能没了"的真正原因。</p>
+     *
+     * <p>现在统一改为：借目标 host 名，用当前 URL 的 path 重建地址
+     * （{@link CdnCandidates#swapHost}）。</p>
+     */
+    private static String urlWithHost(String current, String host) {
+        if (current == null || host == null) return null;
+        String u = CdnCandidates.swapHost(current, host);
+        if (u == null) return null;
+        // 该节点对这个档位曾 416 → 不能选
+        if (isBadForQuality(u)) return null;
+        return u;
     }
 
     private static String shortHost(String h) {

@@ -176,6 +176,24 @@ public final class LocalProxy {
             //   （实测 120.237.56.187 反复 416）。这里再过一道，
             //   确保最终地址不是不稳定源；换 host 时保持 path 不变。
             pick = CdnRacer.stabilizeUrl(pick);
+            // 2026-12-02 硬保险：任何选路分支都不许把「别的流」的地址交出去。
+            //   候选池（lastCands）是视频级的，264、265、audio 混在一起；历史实现
+            //   （urlWithHost 按 host 从池里匹配）在给音频换节点时会返回视频的整条 URL
+            //   → 播放器拿视频字节当音频解码 → 声音直接消失（用户实测：每次换节点
+            //   之后声音就可能消失）。这里按 path 做最后一道校验，不一致就退回
+            //   本请求自己的地址，代价只是这一次不换节点。
+            if (pick != null && !pick.equals(original)) {
+                String wantPath = pathOf(original);
+                String gotPath = pathOf(pick);
+                if (wantPath != null && !wantPath.equals(gotPath)) {
+                    if (Recon.first("CDN:STREAM-GUARD", String.valueOf(gotPath))) {
+                        Recon.note("CDN:STREAM-GUARD", "选路给出了别的流的地址（" + gotPath
+                                + " ≠ " + wantPath + "，host=" + Recon.hostOf(pick)
+                                + "）→ 已退回本请求的地址");
+                    }
+                    pick = original;
+                }
+            }
             // 是否真的换了 host —— 换过才需要"失败回退原地址"（见下面的 FALLBACK）
             boolean switchedHost = false;
             if (pick != null && !pick.equals(original)) {
