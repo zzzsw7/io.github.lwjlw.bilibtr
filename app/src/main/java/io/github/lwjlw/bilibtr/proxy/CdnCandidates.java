@@ -144,7 +144,7 @@ public final class CdnCandidates {
      *   <li>带显式端口的 IP 直连型：PCDN 边缘节点，连通性与 Range 支持都不稳定。</li>
      * </ul>
      */
-    static boolean isUnstableSource(String url) {
+    public static boolean isUnstableSource(String url) {
         String host = Recon.hostOf(url);
         if (host == null) return false;
         if (host.contains("302ppio")) return true;

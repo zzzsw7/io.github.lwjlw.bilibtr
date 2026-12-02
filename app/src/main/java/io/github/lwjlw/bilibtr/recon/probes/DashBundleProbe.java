@@ -11,6 +11,7 @@ import java.util.Set;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedInterface.Hooker;
 import io.github.lwjlw.bilibtr.proxy.AltRegistry;
+import io.github.lwjlw.bilibtr.proxy.CdnCandidates;
 import io.github.lwjlw.bilibtr.proxy.ProxyConfig;
 import io.github.lwjlw.bilibtr.proxy.UrlRewriter;
 import io.github.lwjlw.bilibtr.recon.Hooks;
@@ -197,7 +198,20 @@ public final class DashBundleProbe {
 
     /** 收集这一路流里所有远端媒体地址（去重）。 */
     private static List<String> collectCandidates(Bundle stream) {
-        List<String> out = new ArrayList<>();
+        // ★ 2026-12-02：**这里也要做不稳定源降权**。
+        //
+        // 踩过的坑：CdnCandidates.expand() 里有降权逻辑，但那只在
+        // CdnRacer.resolve() 运行期选路时才走。而候选池是通过
+        // AltRegistry.register(cands) 在**改写时**就注册好的，
+        // cands 来自这里 —— 绕过了 expand()，所以降权对 8.x DASH 完全无效。
+        //
+        // 实测（11:28 日志）：
+        //   [CDN:POOL] id=14 候选 18 个: upos-sz-302ppio ×6, upos-sz-mirrorhw, ...
+        //   302ppio 排在域名前面 → 每次选路先撞 302/416 → 一直缓冲
+        //
+        // 所以这里按同样的规则重排：稳定的（域名型）在前，不稳定的在后。
+        List<String> stable = new ArrayList<>();
+        List<String> unstable = new ArrayList<>();
         for (String urlKey : URL_KEYS) {
             Bundle urls = getBundle(stream, urlKey);
             if (urls == null) continue;
@@ -206,8 +220,17 @@ public final class DashBundleProbe {
                 if (!(v instanceof String)) continue;
                 String s = (String) v;
                 if (!isRewritable(s)) continue;
-                if (!out.contains(s)) out.add(s);
+                if (stable.contains(s) || unstable.contains(s)) continue;
+                if (CdnCandidates.isUnstableSource(s)) unstable.add(s);
+                else stable.add(s);
             }
+        }
+        List<String> out = new ArrayList<>(stable.size() + unstable.size());
+        out.addAll(stable);
+        out.addAll(unstable);
+        if (!unstable.isEmpty() && Recon.first("DASH:DEMOTE", String.valueOf(unstable.size()))) {
+            Recon.note("DASH:DEMOTE", "候选池不稳定源排后：" + unstable.size()
+                    + " 个（稳定 " + stable.size() + " 个）");
         }
         return out;
     }

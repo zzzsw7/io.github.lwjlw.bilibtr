@@ -31,10 +31,19 @@ public final class StallWatcher {
     private StallWatcher() {
     }
 
+    /** 播放器侧最近一次报上来的卡顿速率（次/分）；没有数据时返回 0。 */
+    private static volatile long reportedStalls = -1L;
+
+    public static long stallsPerMin() {
+        long v = reportedStalls;
+        return v > 0 ? v : 0;
+    }
+
     /** 由 {@link StatsPusher} 每 2 秒喂一次（bps = 当前实际吞吐）。 */
     public static void tick(long bps) {
         try {
             long stalls = SpeedSession.lastStallsPerMin();
+            if (stalls >= 0) reportedStalls = stalls;   // 面板显示用，不管有没有触发动作
             if (stalls < 0) return;                 // 播放器侧还没采到数据
             long prev = lastStalls;
             lastStalls = stalls;

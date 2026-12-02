@@ -205,7 +205,12 @@ public final class SpeedSession {
                     smp.bufferTime = callLong(tracker, "getBufferTime", 0L);
                     // 卡顿口径：每分钟缓冲次数 + 掉帧率
                     smp.bufferPerMin = callLong(tracker, "getMinuteBufferCount");
-                    LAST_STALLS = smp.bufferPerMin;
+                    // ★ 2026-12-02：`bufferPerMin` 来自播放器 tracker，8.14 上常取不到（恒 -1），
+                    //   导致面板"卡顿"一直显示 -1。为 0 或负数时改用代理侧自己统计的
+                    //   卡顿速率（StallWatcher 按吞吐骤降判定的，见 StallWatcher.tick）。
+                    LAST_STALLS = smp.bufferPerMin > 0
+                            ? smp.bufferPerMin
+                            : io.github.lwjlw.bilibtr.proxy.StallWatcher.stallsPerMin();
                     LAST_BUFFER = smp.bufferTime;
                 }
                 if (item != null) {
