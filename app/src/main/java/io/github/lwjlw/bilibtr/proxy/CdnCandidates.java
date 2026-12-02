@@ -71,25 +71,7 @@ public final class CdnCandidates {
         if (primary != null) out.add(primary);
         if (alternates != null) {
             for (String a : alternates) {
-                if (a == null || out.contains(a)) continue;
-                // ★ 2026-12-02：过滤掉**不能当普通 Range 源**的地址。
-                //
-                // 实测（10:44 日志，一次播放触发 10+ 次回退）：
-                //   [PROXY:FALLBACK] 换节点 upos-sz-302ppio 返回 302 → 回退重试
-                //   [PROXY:FALLBACK] 换节点 upos-sz-mirror08c 返回 416 → 回退重试
-                // 每次回退都要多一个来回，音频请求间隔被拖到 4~5 秒，
-                // 表现就是"画面前进但声音一卡一卡"。
-                //
-                // 判据：
-                //   - host 含 `302ppio`：这类节点靠 302 分发，永远不直接回 206；
-                //   - host 带显式端口（如 `:4480` / `:4483`）：PCDN 直连节点，
-                //     连通性和 Range 支持都不稳（CdnCandidates 注释里也提过）。
-                if (isUnstableSource(a)) {
-                    Recon.note("CDN:SKIP-UNSTABLE",
-                            "候选池排除不稳定源：" + Recon.hostOf(a));
-                    continue;
-                }
-                out.add(a);
+                if (a != null && !out.contains(a)) out.add(a);
             }
         }
         // 换 host 用一个"底座地址"：优先 bilivideo 家族的那条
@@ -122,35 +104,6 @@ public final class CdnCandidates {
             out = new ArrayList<>(out.subList(0, MAX_CANDIDATES));
         }
         return out;
-    }
-
-    /**
-     * 这个地址是否**不适合当普通 Range 源**。
-     *
-     * <p>两类：</p>
-     * <ul>
-     *   <li>`302ppio` 型：靠 302 跳转分发，直接请求拿不到 206；</li>
-     *   <li>带显式端口的 IP 直连型：PCDN 边缘节点，连通性与 Range 支持都不稳定。</li>
-     * </ul>
-     */
-    static boolean isUnstableSource(String url) {
-        String host = Recon.hostOf(url);
-        if (host == null) return false;
-        if (host.contains("302ppio")) return true;
-        // Recon.hostOf 已去掉端口，这里回头在原始串的 authority 段里看有没有 ":"
-        int sp = url.indexOf("://");
-        if (sp >= 0) {
-            int hs = sp + 3;
-            int pe = hs;
-            while (pe < url.length()) {
-                char c = url.charAt(pe);
-                if (c == '/' || c == '?' || c == '#') break;
-                pe++;
-            }
-            String authority = url.substring(hs, pe);
-            if (authority.contains(":")) return true;   // 带端口的直连节点
-        }
-        return false;
     }
 
     private static boolean containsHost(List<String> urls, String host) {

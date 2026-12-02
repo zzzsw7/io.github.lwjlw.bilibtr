@@ -172,13 +172,10 @@ public final class LocalProxy {
             //（大陆 8 + 海外 4 全在表里）。谁实测快用谁，不做地理偏好。
             // 没有候选 id 时也照样能跑（靠换 host 变体）。
             String pick = CdnRacer.resolve(queryParam(target, "id"), original, headers);
-            // 是否真的换了 host —— 换过才需要"失败回退原地址"（见下面的 FALLBACK）
-            boolean switchedHost = false;
             if (pick != null && !pick.equals(original)) {
                 upUrl = mergeExtraParams(pick, target);
-                switchedHost = !String.valueOf(Recon.hostOf(original))
-                        .equals(String.valueOf(Recon.hostOf(upUrl)));
-                if (switchedHost && Recon.first("CDN:USE", Recon.hostOf(upUrl))) {
+                if (!Recon.hostOf(original).equals(Recon.hostOf(upUrl))
+                        && Recon.first("CDN:USE", Recon.hostOf(upUrl))) {
                     Recon.note("CDN:USE", "改用 " + Recon.hostOf(upUrl)
                             + "（原 " + Recon.hostOf(original) + "）"
                             + " 实测评分{" + CdnRacer.emaSummary() + "}");
@@ -305,48 +302,6 @@ public final class LocalProxy {
                 writeSimple(out, 502, "Bad Gateway", "upstream closed\n");
                 return;
             }
-
-            // ★ 2026-12-02：**换节点失败要立刻回退原地址重试**。
-            //
-            // 实测卡死（有声音没画面）：
-            //   [CDN:USE] 改用 upos-sz-mirror08c（原 183.131.147.6）
-            //   [PROXY:ERRBODY] <html>              ← 新节点回了错误页
-            //   [CACHE:PUT] offset=134742016 ... 连续末尾=124780543
-            //   ↑ 中间缺了 1000 万字节，播放器读到断档就停住
-            //   音频轨是独立一路、位置不同，所以还有声音。
-            //
-            // 根因：换 host 后签名常常失效（akamai 的 hdnts 按 CDN 各签），
-            //   新节点直接回 4xx/5xx 的 HTML 页。原实现拿到响应就往前写，
-            //   没有任何回退，这段数据就永久丢了。
-            //
-            // 修法：只要**用过换节点**且状态码不是 206，就丢掉这条连接，
-            //   用原始地址重新请求一次。原始地址一定带合法签名，最稳。
-            //   注意：必须在写响应给客户端之前判断（下面紧跟就是写回）。
-            if (!isOkStatus(status) && switchedHost) {
-                Recon.note("PROXY:FALLBACK", "换节点 " + Recon.hostOf(upUrl)
-                        + " 返回 " + status.trim() + " → 回退原地址重试");
-                UpstreamPool.discard(upstream);
-                upstream = null;
-                upUrl = original;
-                switchedHost = false;
-
-                URL u2 = new URL(upUrl);
-                boolean t2 = "https".equalsIgnoreCase(u2.getProtocol());
-                int p2 = u2.getPort() > 0 ? u2.getPort() : (t2 ? 443 : 80);
-                upstream = UpstreamPool.acquire(u2.getHost(), p2,
-                        CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, t2);
-                UpstreamPool.noteReuse(upstream);
-                upstream.out.write(buildUpstreamRequest(method, upUrl, u2, headers)
-                        .getBytes(StandardCharsets.ISO_8859_1));
-                upstream.out.flush();
-                upIn = upstream.in;
-                status = readLine(upIn);
-                if (status == null) {
-                    writeSimple(out, 502, "Bad Gateway", "upstream closed (fallback)\n");
-                    return;
-                }
-            }
-
             long ttfb = SystemClock.elapsedRealtime() - tReq;
             out.write((status + "\r\n").getBytes(StandardCharsets.ISO_8859_1));
             long contentLength = -1;
@@ -462,12 +417,6 @@ public final class LocalProxy {
         } catch (Throwable t) {
             return 0;
         }
-    }
-
-    /** 是否是可用的媒体分片响应（206；个别 CDN 对整文件请求回 200 也接受）。 */
-    private static boolean isOkStatus(String statusLine) {
-        int c = codeOf(statusLine);
-        return c == 206 || c == 200;
     }
 
     /** 原样转发请求；签名 query 一字不动，只换 Host 并强制短连接。 */
