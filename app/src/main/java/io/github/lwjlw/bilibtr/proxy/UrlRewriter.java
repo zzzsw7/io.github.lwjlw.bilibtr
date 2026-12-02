@@ -56,6 +56,22 @@ public final class UrlRewriter {
             }
             return null;
         }
+        // ★ 2026-12-02：**DRM 加密流整条放行，绝不改写**。
+        //
+        // 实测（充电视频）：起播正常（videoFirstFrameMs=352）→ 播约 6 秒
+        // → playerPosition 归零 → 黑屏。代理侧数据完全正常（206 + CACHE-HIT 持续），
+        // 说明不是取不到数据，而是解密失败。
+        //
+        // 解密链路要求 URL 与 drm_kid 绑定；换成 127.0.0.1 后字符串变了 → 解密失败。
+        // 这里做最后一道保险（DashBundleProbe 已在 Bundle 层按 drm 字段拦过，
+        // 但 9.x 的 String[] 通道没有那些字段，只能靠 URL 特征判断）。
+        if (isDrmUrl(original)) {
+            if (Recon.first("REWRITE:SKIP-DRM", Recon.sanitize(original))) {
+                Recon.note("REWRITE:SKIP-DRM",
+                        "DRM 地址，跳过改写：" + Recon.clip(Recon.sanitize(original), 100));
+            }
+            return null;
+        }
         // ★ 2026-12-01：先解包"我们的代理地址被换回 CDN 主机名"的形态（见 unwrapProxy）
         original = unwrapProxy(original);
         if (original == null || original.length() < 16) return null;
@@ -68,6 +84,41 @@ public final class UrlRewriter {
         String url = "http://127.0.0.1:" + port + "/media?u=" + b64 + "&k=" + kindOf(original);
         if (poolId != null) url = url + "&id=" + poolId;
         return url;
+    }
+
+    /**
+     * 是否是 DRM 加密流的地址。
+     *
+     * <p>URL 层面的可判据（B站 的加密内容会用这些特征）：</p>
+     * <ul>
+     *   <li>`.m4s` 路径里带 `drm` / `enc` 标记；</li>
+     *   <li>query 里带 `drm` / `kid` / `hdnts`（Akamai 的 DRM token）。</li>
+     * </ul>
+     *
+     * <p>宁严勿松：漏判 = 这个视频少一层加速；误判 = 这个视频黑屏看不了。
+     * 后者严重得多。</p>
+     */
+    static boolean isDrmUrl(String url) {
+        if (url == null) return false;
+        int q = url.indexOf('?');
+        // 只看 path 部分判断路径标记，避免 query 里的随机串误命中
+        String path = (q > 0 ? url.substring(0, q) : url).toLowerCase();
+        if (path.contains("/drm/") || path.contains("_drm.") || path.endsWith("/drm")) return true;
+        // `.enc.mp4` / `.enc.m4s` 这类
+        if (path.endsWith(".enc") || path.contains(".enc.")) return true;
+        // query 里的 DRM 签名参数（Akamai hdnts、kid）
+        if (q > 0) {
+            String query = url.substring(q + 1).toLowerCase();
+            for (String kv : query.split("&")) {
+                int e = kv.indexOf('=');
+                String k = e > 0 ? kv.substring(0, e) : kv;
+                if ("kid".equals(k) || "hdnts".equals(k) || "drm_type".equals(k)
+                        || "drm_kid".equals(k)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
