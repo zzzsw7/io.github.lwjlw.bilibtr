@@ -477,6 +477,40 @@ public final class RangeFetcher {
 
             long contentLength = hdr.contentLength;
             String cr = hdr.contentRange;
+
+            // ★ 2026-12-02：**CDN 对 Range 请求回 200（整个文件）也要接受**。
+            //
+            // 实测：[PREFETCH:FAIL] @17825792 -> part failed: status 200
+            //   个别 CDN 节点不支持 Range，或对大分片直接给全量。
+            //   原实现一律 throw，导致预读在那一段永久失败（每次都重试、每次都失败）。
+            //
+            // 处理：读整个响应体，从 start 处截取 [start, end]；
+            //   如果 start 超出文件长度（说明该节点数据更短），按失败处理。
+            if (status == 200) {
+                byte[] all = readFully(c.in, contentLength);
+                if (all.length <= start) {
+                    throw new IllegalStateException("status 200 but len " + all.length
+                            + " <= start " + start);
+                }
+                int from = (int) start;
+                int to = (int) Math.min((long) all.length, end + 1);
+                int n = to - from;
+                byte[] slice = new byte[n];
+                System.arraycopy(all, from, slice, 0, n);
+
+                Part p = new Part();
+                p.data = slice;
+                p.contentType = hdr.contentType;
+                p.total = all.length;
+                UpstreamPool.discard(c);      // body 可能没读完，不复用
+                ConnSpeed.record(n, System.currentTimeMillis() - t0);
+                if (Recon.first("PART:200OK", Recon.hostOf(currentUrl))) {
+                    Recon.note("PART:200OK", "CDN 回 200 全量，已截取 "
+                            + n + "B（host=" + Recon.hostOf(currentUrl) + "）");
+                }
+                return p;
+            }
+
             if (status != 206) throw new IllegalStateException("status " + status);
             if (parseCrBound(cr, 0) != start || parseCrBound(cr, 1) != end) {
                 throw new IllegalStateException("content-range " + cr);
@@ -509,6 +543,24 @@ public final class RangeFetcher {
             UpstreamPool.discard(c);        // 任何异常 → 丢弃，绝不归池
             return null;
         }
+    }
+
+    /** 读完整个响应体（contentLength 未知时读到流结束）。 */
+    private static byte[] readFully(java.io.InputStream in, long contentLength) throws Exception {
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(
+                contentLength > 0 && contentLength < (64 << 20) ? (int) contentLength : 8192);
+        byte[] buf = new byte[64 * 1024];
+        long done = 0;
+        while (true) {
+            if (contentLength >= 0 && done >= contentLength) break;
+            int want = contentLength >= 0
+                    ? (int) Math.min(buf.length, contentLength - done) : buf.length;
+            int r = in.read(buf, 0, want);
+            if (r <= 0) break;
+            bos.write(buf, 0, r);
+            done += r;
+        }
+        return bos.toByteArray();
     }
 
     private static String buildRequest(String method, URL u, Map<String, String> headers,
