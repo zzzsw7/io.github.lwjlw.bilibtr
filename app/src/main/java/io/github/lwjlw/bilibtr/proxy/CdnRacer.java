@@ -704,7 +704,62 @@ public final class CdnRacer {
     // ------------------------------------------------------------------ 目标码率
 
     /** 目标速率 = URL 里的 `bw`(bit/s) ÷ 8 × 1.2；没有就用兜底值。 */
+    /**
+     * **真实档位码率表**：档位 ID（URL 里的 `-1-30121` → `30121`）→ bit/s。
+     *
+     * <p>2026-12-02 加。背景：4K 卡住时日志显示</p>
+     * <pre>
+     *   [CDN:KEEP] 锚点 upos-lcdn-cqgl01 实测 574KB/s ≥ 目标 107KB/s → 保持不动
+     *   [CONC:SNAP] 目标 3.09MB/s（另一处又算对了）
+     * </pre>
+     * <p>同一个视频，目标一会儿 107KB/s 一会儿 3.09MB/s —— 因为 `targetBps()`
+     * 只看 URL 的 `bw=` 参数，而播放器请求某些档位时该参数缺失或被抹掉，
+     * 于是落到 FALLBACK 或低档值，把"4K 需要 3.7MB/s"误判成"574KB/s 够用"，
+     * 结果死守一个慢节点不放。</p>
+     *
+     * <p>而 DASH Bundle 里本来就有准确数据：`dash_bandwidth[key]`（如 120 → 29833059）。
+     * 由 {@code DashBundleProbe} 在改写时把 "URL 档位 ID → 该档位带宽" 登记到这里，
+     * `targetBps()` 优先查它。</p>
+     */
+    private static final Map<String, Long> QUALITY_BPS = new ConcurrentHashMap<>();
+
+    /** 登记一个档位的真实码率（bit/s）。由 DashBundleProbe 调用。 */
+    public static void noteQualityBps(String qualityId, long bitrate) {
+        if (qualityId == null || qualityId.isEmpty() || bitrate <= 0) return;
+        QUALITY_BPS.put(qualityId, bitrate);
+    }
+
+    /**
+     * 从媒体 URL 里取档位 ID：`.../xxx-1-30121.m4s` → `30121`。
+     *
+     * <p>B站 DASH 的档位编号：30033/30064/30077 标清~1080P、
+     * 30120=4K、30121=4K(HDR/杜比)、30216/30232/30280=音频。</p>
+     */
+    public static String qualityIdOf(String url) {
+        if (url == null) return null;
+        try {
+            java.util.regex.Matcher m = QID.matcher(url);
+            return m.find() ? m.group(1) : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    // 档位数字 2~5 位：DASH 是 5 位（30121），P2P 的 .mp4 只有 3 位（-1-448）
+    private static final java.util.regex.Pattern QID =
+            java.util.regex.Pattern.compile("-\\d+-(\\d{2,5})\\.(?:m4s|mp4)");
+
     static double targetBps(String url) {
+        // ① **优先**用 Bundle 登记的真实档位码率（4K 场景靠这个才判得准）
+        try {
+            String qid = qualityIdOf(url);
+            if (qid != null) {
+                Long real = QUALITY_BPS.get(qid);
+                if (real != null && real > 0) return real / 8.0 * TARGET_MARGIN;
+            }
+        } catch (Throwable ignored) {
+        }
+        // ② 退回 URL 的 bw 参数
         try {
             long bw = queryLong(url, "bw");
             if (bw > 0) return bw / 8.0 * TARGET_MARGIN;

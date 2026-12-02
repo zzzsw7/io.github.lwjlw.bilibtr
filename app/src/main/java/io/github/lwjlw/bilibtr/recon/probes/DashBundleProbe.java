@@ -12,6 +12,7 @@ import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedInterface.Hooker;
 import io.github.lwjlw.bilibtr.proxy.AltRegistry;
 import io.github.lwjlw.bilibtr.proxy.CdnCandidates;
+import io.github.lwjlw.bilibtr.proxy.CdnRacer;
 import io.github.lwjlw.bilibtr.proxy.ProxyConfig;
 import io.github.lwjlw.bilibtr.proxy.UrlRewriter;
 import io.github.lwjlw.bilibtr.recon.Hooks;
@@ -173,6 +174,12 @@ public final class DashBundleProbe {
             //   → 属服务端权限限制（无试看只下发密文），与改写无关。
             //   没有证据表明"有权限的 DRM 流不能改写"，就不该预先牺牲加速。
 
+            // ★ 2026-12-02：**先登记"档位 ID → 真实码率"**，再改写 URL。
+            //   必须在改写前做：改写后 URL 变成 127.0.0.1，提取不到档位 ID。
+            //   用途见 CdnRacer.targetBps() —— 4K 的码率高达 29.8Mbps，
+            //   只靠 URL 的 bw= 参数会误判成"几百 KB/s 就够"，导致死守慢节点。
+            registerQualityBps(stream);
+
             // 先把三组 URL 容器里的候选收集起来，合成候选池（同一路流的 base 与 backup
             // 内容相同、签名不同，正是竞速要的那组）。
             List<String> cands = collectCandidates(stream);
@@ -193,6 +200,34 @@ public final class DashBundleProbe {
                     + " 改写 " + urls + " 个 URL"
                     + (skippedFd > 0 ? "，跳过 " + skippedFd + " 条 fd 流" : "")
                     + "，候选池 " + (urls > 0 ? "已登记" : "无"));
+        }
+    }
+
+    /**
+     * 把这一路流的「URL 档位 ID → 该档位码率(bit/s)」登记到 CdnRacer。
+     *
+     * <p>数据来源：Bundle 里 `dash_base_url[key]` 是 URL，
+     * `dash_bandwidth[key]` 是同一 key 的码率。key 本身（如 120）是内部编号，
+     * 而 URL 里的 `-1-30121` 才是播放器请求时用的档位 ID —— 两者要配起来用。</p>
+     */
+    private static void registerQualityBps(Bundle stream) {
+        Bundle bases = getBundle(stream, "dash_base_url");
+        Bundle bws = getBundle(stream, KEY_BANDWIDTH);
+        if (bases == null || bws == null) return;
+        int n = 0;
+        for (String key : keysOf(bases)) {
+            Object u = bases.get(key);
+            Object bw = bws.get(key);
+            if (!(u instanceof String) || !(bw instanceof Number)) continue;
+            String qid = CdnRacer.qualityIdOf((String) u);
+            long bps = ((Number) bw).longValue();
+            if (qid == null || bps <= 0) continue;
+            CdnRacer.noteQualityBps(qid, bps);
+            n++;
+        }
+        if (n > 0 && Recon.first("DASH:QBPS", String.valueOf(n))) {
+            Recon.note("DASH:QBPS", "已登记 " + n + " 个档位的真实码率"
+                    + "（供 targetBps 判断，避免把 4K 当低码率）");
         }
     }
 
