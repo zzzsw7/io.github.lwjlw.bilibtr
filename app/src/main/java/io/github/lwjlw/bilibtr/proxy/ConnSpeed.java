@@ -347,7 +347,12 @@ public final class ConnSpeed {
     /** 播放器口径的卡顿次数/分（诊断用；-1 = 还没采到）。 */
     private static long lastStalls() {
         try {
-            return io.github.lwjlw.bilibtr.recon.SpeedSession.lastStallsPerMin();
+            // 代理进程里 SpeedSession 的静态量恒为 -1（跨进程），
+            //   真正有数据的是 StallWatcher（它从播放器进程落盘的 btr-stall.txt 读）。
+            long v = StallWatcher.stallsPerMin();
+            if (v > 0) return v;
+            long s = io.github.lwjlw.bilibtr.recon.SpeedSession.lastStallsPerMin();
+            return s > 0 ? s : v;
         } catch (Throwable t) {
             return -1;
         }

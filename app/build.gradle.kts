@@ -23,8 +23,8 @@ android {
         applicationId = "io.github.lwjlw.bilibtr"
         minSdk = 31
         targetSdk = 37
-        versionCode = 8
-        versionName = "1.2.4"
+        versionCode = 9
+        versionName = "1.2.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

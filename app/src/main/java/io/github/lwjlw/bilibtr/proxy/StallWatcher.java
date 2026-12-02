@@ -27,6 +27,8 @@ public final class StallWatcher {
     /** 上一次看到的卡顿计数。 */
     private static volatile long lastStalls = -1L;
     private static volatile long lastActionAt = 0L;
+    /** 上一次写进日志的卡顿值（值变了才记一条，避免刷屏）。 */
+    private static volatile long lastLogged = -2L;
 
     private StallWatcher() {
     }
@@ -78,6 +80,10 @@ public final class StallWatcher {
             if (stalls < 0) return;                 // 播放器侧还没采到数据
             long prev = lastStalls;
             lastStalls = stalls;
+            if (stalls != lastLogged) {
+                lastLogged = stalls;
+                Recon.note("STALL:NOW", "播放器报的卡顿：" + stalls + " 次每分钟（上次 " + prev + "）");
+            }
             if (stalls <= 0) return;                // 没卡
             if (prev < 0 || stalls <= prev) return; // 只在"又卡了一次"时动作
             if (bps <= 0) return;                   // 没有流量 → 不是在放

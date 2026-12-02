@@ -85,7 +85,7 @@ public final class StatsPusher {
         sb.append(",\"videoCachedMs\":").append(SpeedSession.lastVideoCachedMs());   // "往前缓冲了几秒"
         sb.append(",\"playSpeed\":").append(PlaySpeed.override());
         sb.append(",\"appSpeed\":").append(PlaySpeed.appSpeed());
-        sb.append(",\"stallsPerMin\":").append(SpeedSession.lastStallsPerMin());
+        sb.append(",\"stallsPerMin\":").append(StallWatcher.stallsPerMin());
         sb.append(",\"ttfbP50Ms\":").append(SpeedSession.lastTtfbP50());
         String active = CdnRacer.activeHost();
         sb.append(",\"activeHost\":\"").append(esc(active)).append('"');
