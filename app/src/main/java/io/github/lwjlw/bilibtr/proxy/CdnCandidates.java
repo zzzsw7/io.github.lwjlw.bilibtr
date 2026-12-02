@@ -68,10 +68,39 @@ public final class CdnCandidates {
      */
     public static List<String> expand(String primary, List<String> alternates) {
         List<String> out = new ArrayList<>();
-        if (primary != null) out.add(primary);
+        // primary 也可能是不稳定源（playurl 直接把 302ppio 当主地址给过来）。
+        // 这种情况下不要把它放第一顺位，否则每次请求都先撞一次 302/416。
+        boolean primaryUnstable = primary != null && isUnstableSource(primary);
+        if (primary != null && !primaryUnstable) out.add(primary);
+        // ★ 2026-12-02：不稳定源**降权排到最后**，而不是直接丢掉。
+        //
+        // 背景（10:44 日志，一次播放触发 10+ 次回退）：
+        //   [PROXY:FALLBACK] 换节点 upos-sz-302ppio 返回 302 → 回退重试
+        //   [PROXY:FALLBACK] 换节点 upos-sz-mirror08c 返回 416 → 回退重试
+        // 每次回退多一个来回，音频请求间隔被拖到 4~5 秒 → "画面前进但声音断续"。
+        //
+        // 曾试过"直接排除"，但极端情况下（playurl 只给 IP 型地址）
+        // 会只剩 1 个候选，彻底失去多 CDN 竞速。所以改成：
+        //   稳定源（域名型）排前面，不稳定源（302ppio / 带端口的 IP 直连）排后面。
+        // 正常情况下永远轮不到它们；万一稳定源全挂，还能兜底。
+        List<String> stable = new ArrayList<>();
+        List<String> unstable = new ArrayList<>();
+        if (primaryUnstable && !unstable.contains(primary)) unstable.add(primary);
         if (alternates != null) {
             for (String a : alternates) {
-                if (a != null && !out.contains(a)) out.add(a);
+                if (a == null || out.contains(a) || stable.contains(a)
+                        || unstable.contains(a)) continue;
+                if (isUnstableSource(a)) unstable.add(a);
+                else stable.add(a);
+            }
+        }
+        out.addAll(stable);
+        if (!unstable.isEmpty()) {
+            out.addAll(unstable);
+            if (Recon.first("CDN:DEMOTE", String.valueOf(unstable.size()))) {
+                Recon.note("CDN:DEMOTE", "不稳定源降权排后：" + unstable.size()
+                        + " 个（" + Recon.hostOf(unstable.get(0))
+                        + (unstable.size() > 1 ? " 等" : "") + "）");
             }
         }
         // 换 host 用一个"底座地址"：优先 bilivideo 家族的那条
@@ -104,6 +133,35 @@ public final class CdnCandidates {
             out = new ArrayList<>(out.subList(0, MAX_CANDIDATES));
         }
         return out;
+    }
+
+    /**
+     * 这个地址是否**不适合当普通 Range 源**。
+     *
+     * <p>两类：</p>
+     * <ul>
+     *   <li>`302ppio` 型：靠 302 跳转分发，直接请求拿不到 206；</li>
+     *   <li>带显式端口的 IP 直连型：PCDN 边缘节点，连通性与 Range 支持都不稳定。</li>
+     * </ul>
+     */
+    static boolean isUnstableSource(String url) {
+        String host = Recon.hostOf(url);
+        if (host == null) return false;
+        if (host.contains("302ppio")) return true;
+        // Recon.hostOf 已去掉端口，这里回头在原始串的 authority 段里看有没有 ":"
+        int sp = url.indexOf("://");
+        if (sp >= 0) {
+            int hs = sp + 3;
+            int pe = hs;
+            while (pe < url.length()) {
+                char c = url.charAt(pe);
+                if (c == '/' || c == '?' || c == '#') break;
+                pe++;
+            }
+            String authority = url.substring(hs, pe);
+            if (authority.contains(":")) return true;   // 带端口的直连节点
+        }
+        return false;
     }
 
     private static boolean containsHost(List<String> urls, String host) {
