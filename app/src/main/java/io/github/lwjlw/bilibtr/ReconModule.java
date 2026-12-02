@@ -19,6 +19,7 @@ import io.github.lwjlw.bilibtr.recon.Reflect;
 import io.github.lwjlw.bilibtr.recon.Sink;
 import io.github.lwjlw.bilibtr.recon.probes.AssetRewriteProbe;
 import io.github.lwjlw.bilibtr.recon.probes.BodyProbe;
+import io.github.lwjlw.bilibtr.recon.probes.DashBundleProbe;
 import io.github.lwjlw.bilibtr.recon.probes.DumpProbe;
 import io.github.lwjlw.bilibtr.recon.probes.JavaUrlProbe;
 import io.github.lwjlw.bilibtr.recon.probes.OkHttpProbe;
@@ -102,6 +103,9 @@ public class ReconModule extends XposedModule {
             RewriteProbe.install(this, cl);
             // 阶段 A.5 第三步：真正的注入点（mediaAssetToJson / setDataSourceJson）
             AssetRewriteProbe.install(this, cl);
+            // 阶段 A.6：8.x 的 ijkdash 通道（DASH Bundle）。
+            // 9.8.0 上没有 setDashDataSource，探针会自己跳过，装了也无副作用。
+            DashBundleProbe.install(this, cl);
             // 阶段 C1：测速埋点（播放器侧口径，直连/代理都可采）
             SpeedProbe.install(this, cl);
             // 测试工具：强制倍速（btr.conf 里 speed=2.0 才生效）
