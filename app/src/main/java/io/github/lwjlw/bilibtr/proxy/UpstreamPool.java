@@ -3,6 +3,8 @@ package io.github.lwjlw.bilibtr.proxy;
 import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.ArrayDeque;
@@ -70,6 +72,25 @@ public final class UpstreamPool {
         return host + ":" + port + (tls ? "/tls" : "");
     }
 
+    /**
+     * 解析 host 的全部地址，**IPv4 排在前面**。
+     *
+     * <p>为什么不用 `InetSocketAddress(host, port)`：它内部只取解析结果的第一条，
+     * 遇到"域名同时有 AAAA/A 记录、但本机没有 IPv6 出口"时会直接失败，
+     * 不会回落到 A 记录（实测 4K 卡住就是这个原因）。</p>
+     */
+    static java.util.List<InetAddress> resolveV4First(String host) throws IOException {
+        InetAddress[] all = InetAddress.getAllByName(host);
+        java.util.List<InetAddress> v4 = new java.util.ArrayList<>();
+        java.util.List<InetAddress> v6 = new java.util.ArrayList<>();
+        for (InetAddress a : all) {
+            if (a instanceof java.net.Inet4Address) v4.add(a);
+            else v6.add(a);
+        }
+        v4.addAll(v6);
+        return v4;
+    }
+
     /** 拿一条连接：优先复用，没有就新建（明文）。 */
     public static Conn acquire(String host, int port, int connectTimeoutMs, int soTimeoutMs)
             throws IOException {
@@ -114,9 +135,41 @@ public final class UpstreamPool {
         c.host = host;
         c.port = port;
         c.tls = tls;
-        Socket raw = new Socket();
-        raw.setTcpNoDelay(true);
-        raw.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+        // ★ 2026-12-02：**优先 IPv4，失败再逐个试其它地址**。
+        //
+        // 实测 4K 卡住：
+        //   [PROXY:ERR] ConnectException: failed to connect to
+        //     upos-sz-mirrorhwb.bilivideo.com/2409:8087:5728:11:3100::5f (port 80)
+        //     from /:: (port 0)
+        //   `2409:...` 是 IPv6，`from /::` 表示本机没有 IPv6 地址 → 立即失败。
+        //
+        // 原实现 `new InetSocketAddress(host, port)` 解析后**只取第一个结果**，
+        // 恰好是 IPv6 时就直接失败，不会回落到 IPv4 —— 那一路请求就此丢失，
+        // 4K 高码率下表现为卡住（低码率还能靠其它并发补上）。
+        //
+        // 现在：把 DNS 的全部结果按"IPv4 优先"排序，逐个尝试，
+        // 全部失败才抛最后一个异常。
+        Socket raw = null;
+        IOException lastErr = null;
+        for (InetAddress addr : resolveV4First(host)) {
+            Socket cand = new Socket();
+            try {
+                cand.setTcpNoDelay(true);
+                cand.connect(new InetSocketAddress(addr, port), connectTimeoutMs);
+                raw = cand;
+                break;
+            } catch (IOException e) {
+                lastErr = e;
+                try {
+                    cand.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (raw == null) {
+            if (lastErr != null) throw lastErr;
+            throw new IOException("no address for " + host);
+        }
         raw.setSoTimeout(soTimeoutMs);
         Socket s = raw;
         if (tls) {
