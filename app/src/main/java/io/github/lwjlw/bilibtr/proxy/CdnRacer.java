@@ -558,12 +558,13 @@ public final class CdnRacer {
             // ① 锚点够用 → 不动（锚点优先）
             if (anchorEma != null && anchorEma >= target) {
                 activeHost = anchor;
-                noteUsed(current, current);
+                String keep = stableFallback(cands, current);
+                noteUsed(keep, current);
                 if (Recon.first("CDN:KEEP", anchor)) {
                     Recon.note("CDN:KEEP", "锚点 " + shortHost(anchor) + " 实测 " + kb(anchorEma)
                             + " ≥ 目标 " + kb(target) + " → 保持不动（锚点优先）");
                 }
-                return current;
+                return keep;
             }
 
             // ② 锚点有实测但不够用 → 只在"另有真实实测明显更快"时换
@@ -590,13 +591,13 @@ public final class CdnRacer {
                         Recon.note("CDN:HOLD", "本可换到 " + shortHost(best.host)
                                 + "，但受驻留/频率限制，暂缓");
                     }
-                    return current;
+                    return stableFallback(cands, current);
                 }
                 if (Recon.first("CDN:KEEP-UNDER", anchor)) {
                     Recon.note("CDN:KEEP", "锚点 " + shortHost(anchor) + "=" + kb(anchorEma)
                             + " 低于目标 " + kb(target) + "，但**没有可信的更优节点** → 不猜、保持");
                 }
-                return current;
+                return stableFallback(cands, current);
             }
 
             // ③ 锚点毫无实测数据 → 冷启动：才用探测结果
@@ -615,8 +616,9 @@ public final class CdnRacer {
             }
             startRace(key, cands, headers);
             noteUsed(current, current);
-            return current;
+            return stableFallback(cands, current);
         } catch (Throwable t) {
+            // catch 里 cands 可能未初始化（异常发生在它赋值之前），直接退回 current
             return current;
         }
     }
@@ -874,6 +876,42 @@ public final class CdnRacer {
                     + "）没有换节点：当前 " + shortHost(activeHost) + " 已是最优或未达门槛");
         }
         return switched ? urlWithHost(lastCands, autoHost) : null;
+    }
+
+    /**
+     * **回退时避开已知不稳定源**（302ppio / 纯 IP / 带端口直连）。
+     *
+     * <p>2026-12-02 修"切换到某节点后黑屏、退出重进才恢复"：</p>
+     *
+     * <p>实测：`autoHost` 被设成 `upos-sz-mirrorali`（自动测速选出的最快），
+     * 但那条流的候选池里没有 mirrorali（测的是视频级 16 个，选路用的是流级 6 个），
+     * `urlWithHost(cands, auto)` 返回 null → `autoHost` 被清空 →
+     * 后面的分支全部落到 `return current`，而 `current` 正是 playurl 给的
+     * `upos-sz-302ppio` —— 它必然回 302/416 → 播放器一直等 → 黑屏。
+     * 退出重进后拿到新的 playurl，才恢复正常。</p>
+     *
+     * <p>所以：**只要决定退回 current，而 current 本身是不稳定源，
+     * 就先从这条流的候选里挑一个稳定源顶上**。挑不到才真的用 current。</p>
+     */
+    static String stableFallback(List<String> cands, String current) {
+        if (current == null) return current;
+        if (!CdnCandidates.isUnstableSource(current)) return current;
+        if (cands == null || cands.isEmpty()) return current;
+        for (String u : cands) {
+            if (u == null || u.equals(current)) continue;
+            if (isUnstableUrl(u)) continue;
+            if (Recon.first("CDN:STABLE-FB", Recon.hostOf(u))) {
+                Recon.note("CDN:STABLE-FB", "原地址 " + shortHost(Recon.hostOf(current))
+                        + " 是不稳定源 → 回退改用 " + shortHost(Recon.hostOf(u)));
+            }
+            return u;
+        }
+        return current;
+    }
+
+    /** 与 CdnCandidates.isUnstableSource 同口径（这里只对 URL 判，避免多一次 hostOf）。 */
+    private static boolean isUnstableUrl(String url) {
+        return CdnCandidates.isUnstableSource(url);
     }
 
     /** 候选里"除 anchor 外卖真实实测最好的"。**只认真实流量，不认探测。** */
