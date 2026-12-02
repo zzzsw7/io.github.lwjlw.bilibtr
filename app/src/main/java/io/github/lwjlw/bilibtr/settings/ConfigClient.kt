@@ -187,39 +187,69 @@ object ConfigClient {
     fun fetchInfo(): String = get("/info")
 
     /**
-     * 汇总**所有在线进程**的 `/info`，取测速进度最完整的那份。
+     * 汇总**所有在线进程**的 `/info`，取信息最完整的那份。
      *
      * 为什么不能只问一个进程：候选池与 `stDone`/`stTotal` 都是**进程内**状态。
-     * 界面如果连到的进程不是发起测速的那个，它的 `stTotal` 一直是 0，
-     * 而按钮判断 `stTotal > 0 && stDone < stTotal` 就永远卡在"测速中"。
+     * 界面如果连到的进程不是发起测速的那个，它的 `stTotal` 一直是 0。
      *
-     * 挑选规则：优先选 `stDone/stTotal` 里 `stTotal` 最大且已完成的；
-     * 其次是 `stTotal` 最大的（进度在走）。
+     * ⚠️ 打分规则（2026-12-02 第二版）：
+     *   原先是「stTotal 大者优先 + 已完成加权」，但 `hosts` 数量用的是
+     *   `json.count { it == '{' }` 这种粗略估计，`stTotal == 0` 的进程
+     *   也可能因为别的原因得高分，导致界面拿到空的 info。
+     *   现在改成明确的优先级：
+     *     1. `stTotal > 0` 的一律优先于 `stTotal == 0`（后者说明没测过速）
+     *     2. 候选节点（hosts 数组长度）多的优先
+     *     3. `stTotal` 大的优先
+     *     4. 已完成的优先
      */
     fun fetchInfoMerged(): String {
         var best = ""
-        var bestScore = -1L
+        var bestKey = Long.MIN_VALUE
         for (i in 0 until PORT_SPAN) {
             val p = PORT_BASE + i
             val text = getOn(p, "/info", 300)
             if (text.isEmpty()) continue
-            val score = infoScore(text)
-            if (score > bestScore) {
-                bestScore = score
+            val total = intField(text, "stTotal")
+            val done = intField(text, "stDone")
+            val hosts = countHosts(text)
+            // 分层编码：有测速进度 > 无进度；然后节点数；然后 total；最后完成标记
+            var key = 0L
+            if (total > 0) key += 1L shl 40
+            key += (hosts.coerceAtMost(999L)) shl 28
+            key += (total.coerceAtMost(9999)).toLong() shl 12
+            if (total > 0 && done >= total) key += 1
+            if (key > bestKey) {
+                bestKey = key
                 best = text
             }
         }
         return best
     }
 
-    /** 给 /info 打分：stTotal 大者优先；完成（stDone==stTotal 且 >0）额外加权。 */
-    private fun infoScore(json: String): Long {
-        val total = intField(json, "stTotal").toLong()
-        val done = intField(json, "stDone").toLong()
-        val hosts = json.count { it == '{' } - 1  // 粗略估计候选数
-        var s = total * 10 + hosts
-        if (total > 0 && done >= total) s += 100000
-        return s
+    /** 数 hosts 数组里的元素个数（比数 `{` 可靠）。 */
+    private fun countHosts(json: String): Long {
+        val start = json.indexOf("\"hosts\":[")
+        if (start < 0) return 0L
+        var i = start + "\"hosts\":[".length
+        var depth = 1
+        var n = 0L
+        var inStr = false
+        var esc = false
+        while (i < json.length) {
+            val c = json[i]
+            if (esc) { esc = false; i++; continue }
+            if (c == '\\') { esc = true; i++; continue }
+            if (c == '"') { inStr = !inStr; i++; continue }
+            if (!inStr) {
+                when (c) {
+                    '[' -> depth++
+                    ']' -> { depth--; if (depth == 0) return n }
+                    '{' -> if (depth == 1) n++
+                }
+            }
+            i++
+        }
+        return n
     }
 
     private fun intField(json: String, name: String): Int {

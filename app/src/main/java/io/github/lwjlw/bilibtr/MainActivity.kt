@@ -309,7 +309,17 @@ private fun NodeCard(info: JSONObject?) {
     var hosts by remember { mutableStateOf<List<Triple<String, String, Boolean>>>(emptyList()) }
 
     // 从轮询来的 info 同步状态
-    LaunchedEffect(info?.optLong("stAt"), info?.optString("activeHost"), info?.optString("pinned")) {
+    //
+    // ⚠️ 2026-12-02 修：原先是
+    //     LaunchedEffect(info?.optLong("stAt"), info?.optString("activeHost"), info?.optString("pinned"))
+    //   这三个值在播放期间**基本不变**，于是这个 effect 只会跑一次，
+    //   stDone/stTotal 被冻结在首次读到的那份（通常是 0）。
+    //   结果就是：注入侧 /info 已经 stDone=15/stTotal=15 了，
+    //   界面却永远显示"测速中 0/N"，按钮也永远禁用。
+    //
+    //   现在改成以 info 实例本身为 key（infoJson 每秒重新解析出新对象），
+    //   并在内部逐字段比较，只有真的要变才写 state，避免多余重组。
+    LaunchedEffect(info) {
         if (info != null) {
             auto = info.optBoolean("auto", true)
             pinned = info.optString("pinned").orEmpty()
@@ -359,10 +369,31 @@ private fun NodeCard(info: JSONObject?) {
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val testing = stTotal > 0 && stDone < stTotal
+                // 兜底超时：点了测速后最多等 30 秒。
+                //
+                // 为什么需要：stDone/stTotal 是**注入侧进程内**的状态。
+                // 如果发起测速的那个进程中途退出/重启（B站 会回收 :ijkservice 等），
+                // 计数会被清零，界面就永远停在 "测速中 x/y"。
+                // 这里加一个本地的墙钟，超时后无论如何恢复按钮，
+                // 宁可让用户重点一次，也不要把界面锁死。
+                var testStartedAt by remember { mutableStateOf(0L) }
+                var nowTick by remember { mutableStateOf(0L) }
+                LaunchedEffect(testStartedAt) {
+                    if (testStartedAt > 0L) {
+                        while (true) {
+                            nowTick = System.currentTimeMillis()
+                            if (nowTick - testStartedAt > 30_000L) break
+                            delay(1000)
+                        }
+                    }
+                }
+                val timedOut = testStartedAt > 0L && nowTick - testStartedAt > 30_000L
+                val testing = stTotal > 0 && stDone < stTotal && !timedOut
                 Button(
                     onClick = {
-                        // 只发指令；进度由轮询回来的 stDone/stTotal 驱动（不再固定等 4 秒）
+                        // 只发指令；进度由轮询回来的 stDone/stTotal 驱动
+                        testStartedAt = System.currentTimeMillis()
+                        nowTick = testStartedAt
                         Thread { ConfigClient.speedTest() }.start()
                     },
                     enabled = !testing,
