@@ -196,7 +196,17 @@ public final class SpeedSession {
                 Object item = s.item;
                 Object tracker = s.tracker;
                 if (item != null) {
-                    smp.tcpSpeed = callLong(item, "getTcpSpeed");
+                    // ★ 2026-12-02：`IjkMediaPlayerItem.getTcpSpeed()` 在 8.14.0 上的实现是：
+                    //     if (mItem == null || !IjkMediaPlayer.msIjkserviceIsConnected) return 0;
+                    //     return mItem.getPropertyLong(0x4ee8, 0);
+                    //   而 msIjkserviceIsConnected 是 :ijkservice 连通标志，主进程里常为 false
+                    //   → 永远返回 0 → 面板速度显示 -1。
+                    //   这里绕过那层判断：直接调 getPropertyLong(20136, 0)。
+                    smp.tcpSpeed = callLong(item, "getPropertyLong", 20136, 0L);
+                    if (smp.tcpSpeed <= 0) {
+                        // 兜底：有的版本 getPropertyLong 签名不同，再试原方法
+                        smp.tcpSpeed = callLong(item, "getTcpSpeed");
+                    }
                     smp.playPosition = callLong(item, "getPlayPosition");
                 }
                 if (tracker != null) {
@@ -213,8 +223,13 @@ public final class SpeedSession {
                             : io.github.lwjlw.bilibtr.proxy.StallWatcher.stallsPerMin();
                     LAST_BUFFER = smp.bufferTime;
                 }
-                if (item != null) {
-                    smp.dropRate = callLong(item, "getDropFrameRate");
+                // ★ 2026-12-02：`getDropFrameRate()` 不在 IjkMediaPlayerItem 上，
+                //   而在 IjkMediaPlayer 上（8.14.0 反编译确认：classes22.dex
+                //   IjkMediaPlayer.getDropFrameRate()F → getPlayerPropertyFloat(0x2717, 0)）。
+                //   原实现反射 item，永远拿不到 → 面板丢帧率恒 -1。
+                Object player = io.github.lwjlw.bilibtr.proxy.PlaySpeed.player();
+                if (player != null) {
+                    smp.dropRate = callLong(player, "getDropFrameRate");
                 }
                 // 倍速快照（诊断用）：把"我们要求几倍"和实际进度放在同一条曲线上
                 try {
