@@ -171,12 +171,14 @@ public final class DashBundleProbe {
             List<String> cands = collectCandidates(stream);
             String poolId = cands.size() >= 2 ? AltRegistry.register(cands) : null;
 
+            int streamChanged = 0;
             for (String urlKey : URL_KEYS) {
-                urls += rewriteUrlMap(stream, urlKey, poolId);
+                streamChanged += rewriteUrlMap(stream, urlKey, poolId);
             }
+            urls += streamChanged;
 
-            // 契约校验：URL 改了但 size 与原流不一致时给出警告（见类注释）。
-            if (urls > 0) verifySizeContract(stream, streamKey);
+            // 契约校验：这一路流确实被改写过时才记录 size/bandwidth，便于核对。
+            if (streamChanged > 0) verifySizeContract(stream, streamKey);
         }
 
         if (urls > 0 || skippedFd > 0) {
