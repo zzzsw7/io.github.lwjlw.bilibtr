@@ -214,13 +214,14 @@ public final class SpeedSession {
                     smp.netError = callLong(tracker, "getNetError");
                     smp.bufferTime = callLong(tracker, "getBufferTime", 0L);
                     // 卡顿口径：每分钟缓冲次数 + 掉帧率
-                    smp.bufferPerMin = callLong(tracker, "getMinuteBufferCount");
+                    // getMinuteBufferCount()F 是 **float**（8.14.0 dex 确认），
+                    // 用 long 读会把 0.6 直接截成 0 → "卡顿"永远显示 0。
+                    smp.bufferPerMin = Math.round(callFloat(tracker, "getMinuteBufferCount"));
                     // ★ 2026-12-02：`bufferPerMin` 来自播放器 tracker，8.14 上常取不到（恒 -1），
                     //   导致面板"卡顿"一直显示 -1。为 0 或负数时改用代理侧自己统计的
                     //   卡顿速率（StallWatcher 按吞吐骤降判定的，见 StallWatcher.tick）。
-                    LAST_STALLS = smp.bufferPerMin > 0
-                            ? smp.bufferPerMin
-                            : io.github.lwjlw.bilibtr.proxy.StallWatcher.stallsPerMin();
+                    LAST_STALLS = smp.bufferPerMin;
+                    writeStallBridge(smp.bufferPerMin);
                     LAST_BUFFER = smp.bufferTime;
                 }
                 // ★ 2026-12-02：`getDropFrameRate()` 不在 IjkMediaPlayerItem 上，
@@ -260,6 +261,53 @@ public final class SpeedSession {
                 }
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    private static final String STALL_BRIDGE = "btr-stall.txt";
+    private static volatile long stallBridgeAt = 0L;
+
+    /**
+     * **把卡顿数写给代理进程。**
+     *
+     * <p>采样（{@link SpeedSession}）跑在**播放器进程**，而 {@code StallWatcher}
+     * 跑在**代理进程**：静态变量不跨进程，代理那边读 {@code lastStallsPerMin()}
+     * 永远是 -1，于是"卡了自动重测换节点"从来没触发过（日志里 100 条快照
+     * 全是"卡顿 -1 次/分"、"缓冲 -1ms" 就是这个原因）。</p>
+     *
+     * <p>所以每 3 秒把 {@code "次数 时间戳"} 落到 recon 目录，代理进程读它。
+     * 文件只有十几个字节，开销可以忽略。</p>
+     */
+    private static void writeStallBridge(long stalls) {
+        try {
+            long now = System.currentTimeMillis();
+            if (now - stallBridgeAt < 3000L) return;
+            stallBridgeAt = now;
+            java.io.File dir = io.github.lwjlw.bilibtr.recon.AppHolder.reconDir();
+            if (dir == null) return;
+            java.io.File f = new java.io.File(dir, STALL_BRIDGE);
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(f, false);
+            try {
+                fos.write((stalls + " " + now).getBytes("UTF-8"));
+                fos.flush();
+            } finally {
+                fos.close();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 反射调用并取浮点返回值（float/double 属性用这个，别用 callLong 截断）。 */
+    private static long callFloat(Object target, String method, Object... args) {
+        try {
+            java.lang.reflect.Method m = find(target.getClass(), method, args.length);
+            if (m == null) return -1;
+            m.setAccessible(true);
+            Object r = m.invoke(target, args);
+            if (r instanceof Number) return Math.round(((Number) r).floatValue());
+            return -1;
+        } catch (Throwable t) {
+            return -1;
         }
     }
 
