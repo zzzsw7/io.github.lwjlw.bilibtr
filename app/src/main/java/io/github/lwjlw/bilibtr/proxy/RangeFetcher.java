@@ -263,51 +263,64 @@ public final class RangeFetcher {
             Conn c = new Conn();
             long t0 = System.currentTimeMillis();
             try {
-                URL u = new URL(url);
-                boolean tls = "https".equalsIgnoreCase(u.getProtocol());
-                int port = u.getPort() > 0 ? u.getPort() : (tls ? 443 : 80);
-                c.pc = UpstreamPool.acquire(u.getHost(), port,
-                        LIGHT.get() ? LIGHT_CONNECT_MS : CONNECT_TIMEOUT_MS,
-                        LIGHT.get() ? LIGHT_READ_MS : READ_TIMEOUT_MS, tls);
-                UpstreamPool.noteReuse(c.pc);
-                c.pc.out.write(buildRequest("GET", u, headers, start, end)
-                        .getBytes(StandardCharsets.ISO_8859_1));
-                c.pc.out.flush();
-
-                String statusLine = readLine(c.pc.in);
-                if (statusLine == null) throw new IllegalStateException("no status");
-                int status = codeOf(statusLine);
-                String cr = null;
-                long clen = -1;
-                boolean connClose = false;
-                boolean chunked = false;
-                String line;
-                while ((line = readLine(c.pc.in)) != null && !line.isEmpty()) {
-                    String low = line.toLowerCase(Locale.US);
-                    int ci = line.indexOf(':');
-                    if (ci <= 0) continue;
-                    String v = line.substring(ci + 1).trim();
-                    if (low.startsWith("content-length:")) clen = parseLong(v, -1);
-                    else if (low.startsWith("content-range:")) cr = v;
-                    else if (low.startsWith("content-type:")) c.contentType = v;
-                    else if (low.startsWith("connection:")) {
-                        connClose = v.toLowerCase(Locale.US).contains("close");
-                    } else if (low.startsWith("transfer-encoding:")) {
-                        chunked = v.toLowerCase(Locale.US).contains("chunked");
+                // ⚠️ 2026-12-02：跟随 302/301/307/308。
+                //   上游原实现只认 206，CDN 一旦回 302 就抛
+                //   `IllegalStateException("status 302")`，
+                //   预读（Prefetcher）碰到就 break 整段停掉，
+                //   主请求路径也会直接失败。
+                //   实测 B站 的 upos-sz-mirrorhw 会做这种跳转。
+                String currentUrl = url;
+                for (int hop = 0; ; hop++) {
+                    if (hop > MAX_REDIRECTS) {
+                        throw new IllegalStateException("too many redirects");
                     }
+                    URL u = new URL(currentUrl);
+                    boolean tls = "https".equalsIgnoreCase(u.getProtocol());
+                    int port = u.getPort() > 0 ? u.getPort() : (tls ? 443 : 80);
+                    c.pc = UpstreamPool.acquire(u.getHost(), port,
+                            LIGHT.get() ? LIGHT_CONNECT_MS : CONNECT_TIMEOUT_MS,
+                            LIGHT.get() ? LIGHT_READ_MS : READ_TIMEOUT_MS, tls);
+                    UpstreamPool.noteReuse(c.pc);
+                    c.pc.out.write(buildRequest("GET", u, headers, start, end)
+                            .getBytes(StandardCharsets.ISO_8859_1));
+                    c.pc.out.flush();
+
+                    Hdr hdr = new Hdr();
+                    int status = readHeaders(c.pc.in, hdr);
+
+                    if (isRedirect(status)) {
+                        String next = resolveLocation(currentUrl, hdr.location);
+                        if (next == null || next.equals(currentUrl)) {
+                            throw new IllegalStateException("status " + status + " (no usable Location)");
+                        }
+                        // 这条连接还挂着未读的 body，不能复用
+                        UpstreamPool.discard(c.pc);
+                        c.pc = null;
+                        currentUrl = next;
+                        if (Recon.first("UP:REDIRECT", Recon.sanitize(next))) {
+                            Recon.note("UP:REDIRECT", status + " -> "
+                                    + Recon.hostOf(next) + Recon.clip(pathOf(next), 60));
+                        }
+                        continue;
+                    }
+
+                    if (status != 206) throw new IllegalStateException("status " + status);
+                    String cr = hdr.contentRange;
+                    if (parseCrBound(cr, 0) != start || parseCrBound(cr, 1) != end) {
+                        throw new IllegalStateException("content-range " + cr);
+                    }
+                    c.total = parseTotal(cr);
+                    long want = end - start + 1;
+                    if (hdr.contentLength >= 0 && hdr.contentLength != want) {
+                        throw new IllegalStateException("len " + hdr.contentLength);
+                    }
+                    c.contentType = hdr.contentType;
+                    c.contentLength = want;
+                    LAST_UPSTREAM_TTFB = System.currentTimeMillis() - t0;   // 真首字节时间
+                    // 只有"长度已知 + 非 chunked + 上游没说 close"才允许复用
+                    c.pc.reusable = !hdr.connClose && !hdr.chunked && hdr.contentLength >= 0;
+                    return c;
                 }
-                if (status != 206) throw new IllegalStateException("status " + status);
-                if (parseCrBound(cr, 0) != start || parseCrBound(cr, 1) != end) {
-                    throw new IllegalStateException("content-range " + cr);
-                }
-                c.total = parseTotal(cr);
-                long want = end - start + 1;
-                if (clen >= 0 && clen != want) throw new IllegalStateException("len " + clen);
-                c.contentLength = want;
-                LAST_UPSTREAM_TTFB = System.currentTimeMillis() - t0;   // 真首字节时间
-                // 只有"长度已知 + 非 chunked + 上游没说 close"才允许复用
-                c.pc.reusable = !connClose && !chunked && clen >= 0;
-                return c;
             } catch (Throwable t) {
                 if (c.pc != null) UpstreamPool.discard(c.pc);
                 return null;
@@ -424,40 +437,46 @@ public final class RangeFetcher {
         long t0 = System.currentTimeMillis();
         LAST_PART_ERR.remove();
         try {
-            URL u = new URL(url);
-            boolean tls = "https".equalsIgnoreCase(u.getProtocol());
-            int port = u.getPort() > 0 ? u.getPort() : (tls ? 443 : 80);
-            c = UpstreamPool.acquire(u.getHost(), port,
-                    LIGHT.get() ? LIGHT_CONNECT_MS : CONNECT_TIMEOUT_MS,
-                    LIGHT.get() ? LIGHT_READ_MS : READ_TIMEOUT_MS, tls);
-            UpstreamPool.noteReuse(c);
-            c.out.write(buildRequest("GET", u, headers, start, end)
-                    .getBytes(StandardCharsets.ISO_8859_1));
-            c.out.flush();
+            // ⚠️ 2026-12-02：与 Conn.open 同样跟随重定向。
+            //   这里原先也只认 206，CDN 回 302 就抛
+            //   `IllegalStateException("status 302")`，导致预读整段停掉
+            //   （实测 [PREFETCH:FAIL] @16252928 -> status 302 连续 4 次）。
+            String currentUrl = url;
+            Hdr hdr = new Hdr();
+            int status;
+            for (int hop = 0; ; hop++) {
+                if (hop > MAX_REDIRECTS) throw new IllegalStateException("too many redirects");
+                URL u = new URL(currentUrl);
+                boolean tls = "https".equalsIgnoreCase(u.getProtocol());
+                int port = u.getPort() > 0 ? u.getPort() : (tls ? 443 : 80);
+                c = UpstreamPool.acquire(u.getHost(), port,
+                        LIGHT.get() ? LIGHT_CONNECT_MS : CONNECT_TIMEOUT_MS,
+                        LIGHT.get() ? LIGHT_READ_MS : READ_TIMEOUT_MS, tls);
+                UpstreamPool.noteReuse(c);
+                c.out.write(buildRequest("GET", u, headers, start, end)
+                        .getBytes(StandardCharsets.ISO_8859_1));
+                c.out.flush();
 
-            String statusLine = readLine(c.in);
-            if (statusLine == null) throw new IllegalStateException("no status");
-            int status = codeOf(statusLine);
-            long contentLength = -1;
-            String cr = null;
-            String ctype = null;
-            boolean connClose = false;
-            boolean chunked = false;
-            String line;
-            while ((line = readLine(c.in)) != null && !line.isEmpty()) {
-                String low = line.toLowerCase(Locale.US);
-                int ci = line.indexOf(':');
-                if (ci <= 0) continue;
-                String v = line.substring(ci + 1).trim();
-                if (low.startsWith("content-length:")) contentLength = parseLong(v, -1);
-                else if (low.startsWith("content-range:")) cr = v;
-                else if (low.startsWith("content-type:")) ctype = v;
-                else if (low.startsWith("connection:")) {
-                    connClose = v.toLowerCase(Locale.US).contains("close");
-                } else if (low.startsWith("transfer-encoding:")) {
-                    chunked = v.toLowerCase(Locale.US).contains("chunked");
+                hdr = new Hdr();
+                status = readHeaders(c.in, hdr);
+
+                if (!isRedirect(status)) break;
+
+                String next = resolveLocation(currentUrl, hdr.location);
+                if (next == null || next.equals(currentUrl)) {
+                    throw new IllegalStateException("status " + status + " (no usable Location)");
+                }
+                UpstreamPool.discard(c);
+                c = null;
+                currentUrl = next;
+                if (Recon.first("UP:REDIRECT", Recon.sanitize(next))) {
+                    Recon.note("UP:REDIRECT", status + " -> "
+                            + Recon.hostOf(next) + Recon.clip(pathOf(next), 60));
                 }
             }
+
+            long contentLength = hdr.contentLength;
+            String cr = hdr.contentRange;
             if (status != 206) throw new IllegalStateException("status " + status);
             if (parseCrBound(cr, 0) != start || parseCrBound(cr, 1) != end) {
                 throw new IllegalStateException("content-range " + cr);
@@ -466,7 +485,7 @@ public final class RangeFetcher {
             if (contentLength >= 0 && contentLength != want) {
                 throw new IllegalStateException("len " + contentLength);
             }
-            c.reusable = !connClose && !chunked && contentLength >= 0;
+            c.reusable = !hdr.connClose && !hdr.chunked && contentLength >= 0;
 
             byte[] buf = new byte[(int) want];
             int off = 0;
@@ -479,7 +498,7 @@ public final class RangeFetcher {
 
             Part p = new Part();
             p.data = buf;
-            p.contentType = ctype;
+            p.contentType = hdr.contentType;
             p.total = parseTotal(cr);
             UpstreamPool.release(c);        // 完整读完 → 归还池子
             // 记录"**单条连接**有多快"——自适应并发数的唯一依据
@@ -516,6 +535,99 @@ public final class RangeFetcher {
         return "connection".equals(k) || "keep-alive".equals(k) || "proxy-connection".equals(k)
                 || "te".equals(k) || "trailer".equals(k) || "upgrade".equals(k)
                 || "proxy-authorization".equals(k);
+    }
+
+    // ------------------------------------------------------------------ 重定向
+
+    /** 最多跟随几次重定向。CDN 一般一跳到位，3 次足够且能防循环。 */
+    private static final int MAX_REDIRECTS = 3;
+
+    /** 是不是需要跟随的重定向状态码。 */
+    static boolean isRedirect(int status) {
+        return status == 301 || status == 302 || status == 303
+                || status == 307 || status == 308;
+    }
+
+    /** 取 URL 的 path 部分（只用于日志，取不到返回 "?"）。 */
+    private static String pathOf(String url) {
+        try {
+            return new URL(url).getPath();
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    /**
+     * 把 `Location` 解析成绝对 URL。
+     *
+     * CDN 的 Location 有三种写法，都要处理：
+     * <ul>
+     *   <li>绝对地址：`http://host/path?...` —— 直接用；</li>
+     *   <li>协议相对：`//host/path?...` —— 补上当前协议；</li>
+     *   <li>站内绝对路径：`/path?...` —— 补上协议+主机+端口。</li>
+     * </ul>
+     * 解析不出来就返回 null（调用方据此放弃跟随，按原错误处理）。
+     */
+    static String resolveLocation(String current, String location) {
+        if (location == null) return null;
+        String loc = location.trim();
+        if (loc.isEmpty()) return null;
+        try {
+            if (loc.startsWith("http://") || loc.startsWith("https://")) return loc;
+            URL base = new URL(current);
+            if (loc.startsWith("//")) {
+                return base.getProtocol() + ":" + loc;
+            }
+            String origin = base.getProtocol() + "://" + base.getHost()
+                    + (base.getPort() > 0 ? ":" + base.getPort() : "");
+            if (loc.startsWith("/")) return origin + loc;
+            // 相对路径：拼到当前 path 的目录部分
+            String p = base.getPath();
+            int slash = p == null ? -1 : p.lastIndexOf('/');
+            String dir = slash >= 0 ? p.substring(0, slash + 1) : "/";
+            return origin + dir + loc;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 读响应头，返回状态码；同时把需要的头塞进 [hdr]。
+     *
+     * 抽出来是因为 `Conn.open` 与 `fetchPartOnce` 原先各写一份，
+     * 加重定向后要读 `Location`，两份都改容易漏。
+     */
+    static int readHeaders(java.io.InputStream in, Hdr hdr) throws Exception {
+        String statusLine = readLine(in);
+        if (statusLine == null) throw new IllegalStateException("no status");
+        int status = codeOf(statusLine);
+        String line;
+        while ((line = readLine(in)) != null && !line.isEmpty()) {
+            String low = line.toLowerCase(Locale.US);
+            int ci = line.indexOf(':');
+            if (ci <= 0) continue;
+            String v = line.substring(ci + 1).trim();
+            if (low.startsWith("content-length:")) hdr.contentLength = parseLong(v, -1);
+            else if (low.startsWith("content-range:")) hdr.contentRange = v;
+            else if (low.startsWith("content-type:")) hdr.contentType = v;
+            else if (low.startsWith("location:")) hdr.location = v;
+            else if (low.startsWith("connection:")) {
+                hdr.connClose = v.toLowerCase(Locale.US).contains("close");
+            } else if (low.startsWith("transfer-encoding:")) {
+                hdr.chunked = v.toLowerCase(Locale.US).contains("chunked");
+            }
+        }
+        return status;
+    }
+
+    /** 响应头载体（只是为了让 {@link #readHeaders} 少写几个参数）。 */
+    static final class Hdr {
+        long contentLength = -1;
+        String contentRange;
+        String contentType;
+        String location;
+        boolean connClose;
+        boolean chunked;
     }
 
     // ================================================================== 静态整段（探测用）
