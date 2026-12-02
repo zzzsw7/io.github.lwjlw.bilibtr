@@ -502,10 +502,27 @@ public final class CdnRacer {
                 //   （不需要打开 btr 软件）。延时 + 限窗都在 AutoPicker 里，避免抢起播的带宽。
                 AutoPicker.onNewVideo(cid, lastCands, headers);
             }
-            if (cands.size() < 2) return current;
-            String key = keyOf(cands);
+            // ★ 2026-12-02：**大文件（>1GB，基本都是 4K）不换 host**。
+            //
+            // 实测：4K 文件实际 5.4GB，但某些 CDN 节点上同 path 只有 475MB，
+            // 在 4.3GB 处请求必然 416。换 host 对这类文件是结构性错误，
+            // 会让播放器放弃该轨（表现就是没声音 / 卡住）。
+            // 大文件靠**并发分片**提速即可，不依赖换 CDN。
             String anchor = Recon.hostOf(current);
             if (anchor == null) return current;
+
+            if (isBigFile(current)) {
+                if (Recon.first("CDN:BIGFILE-KEEP", anchor)) {
+                    Recon.note("CDN:BIGFILE-KEEP", "大文件不换 host（原始 "
+                            + shortHost(anchor) + "）→ 只用并发加速");
+                }
+                activeHost = anchor;
+                noteUsed(current, current);
+                return current;
+            }
+
+            if (cands.size() < 2) return current;
+            String key = keyOf(cands);
 
             // ⓪ **界面手动锁定**优先级最高
             String pin = pinHost;
@@ -722,6 +739,40 @@ public final class CdnRacer {
      * `targetBps()` 优先查它。</p>
      */
     private static final Map<String, Long> QUALITY_BPS = new ConcurrentHashMap<>();
+
+    /**
+     * **档位文件大小表**：档位 ID → 字节数。由 DashBundleProbe 从 dash_size 登记。
+     *
+     * <p>2026-12-02 加。实测发现**不同 CDN 上同名 path 的文件大小差异巨大**：</p>
+     * <pre>
+     *   4K 档位实际 5.4GB，但某些节点上同 path 只有 475MB
+     *   → 在 4.3GB 处请求该节点，必然 416 Requested Range Not Satisfiable
+     * </pre>
+     * <p>所以对超大文件**不能换 host**，否则数据必然不一致
+     * （表现：416 反复、音频/视频轨被播放器放弃 → 没声音）。
+     * 并发加速本身就能提速，不需要靠换 CDN。</p>
+     */
+    private static final Map<String, Long> QUALITY_SIZE = new ConcurrentHashMap<>();
+
+    /** 超过这个大小就视为"大文件"，禁止换 host。 */
+    private static final long BIG_FILE_BYTES = 1024L * 1024 * 1024;   // 1GB
+
+    public static void noteQualitySize(String qualityId, long bytes) {
+        if (qualityId == null || qualityId.isEmpty() || bytes <= 0) return;
+        QUALITY_SIZE.put(qualityId, bytes);
+    }
+
+    /** 这个 URL 对应的档位是否是大文件（禁止换 host）。未知时按"小"处理。 */
+    public static boolean isBigFile(String url) {
+        try {
+            String qid = qualityIdOf(url);
+            if (qid == null) return false;
+            Long sz = QUALITY_SIZE.get(qid);
+            return sz != null && sz > BIG_FILE_BYTES;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
 
     /** 登记一个档位的真实码率（bit/s）。由 DashBundleProbe 调用。 */
     public static void noteQualityBps(String qualityId, long bitrate) {

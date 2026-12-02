@@ -213,17 +213,29 @@ public final class DashBundleProbe {
     private static void registerQualityBps(Bundle stream) {
         Bundle bases = getBundle(stream, "dash_base_url");
         Bundle bws = getBundle(stream, KEY_BANDWIDTH);
-        if (bases == null || bws == null) return;
+        Bundle sizes = getBundle(stream, KEY_SIZE);
+        if (bases == null) return;
         int n = 0;
         for (String key : keysOf(bases)) {
             Object u = bases.get(key);
-            Object bw = bws.get(key);
-            if (!(u instanceof String) || !(bw instanceof Number)) continue;
+            if (!(u instanceof String)) continue;
             String qid = CdnRacer.qualityIdOf((String) u);
-            long bps = ((Number) bw).longValue();
-            if (qid == null || bps <= 0) continue;
-            CdnRacer.noteQualityBps(qid, bps);
-            n++;
+            if (qid == null) continue;
+            // 码率（用于算目标吞吐）
+            if (bws != null) {
+                Object bw = bws.get(key);
+                if (bw instanceof Number && ((Number) bw).longValue() > 0) {
+                    CdnRacer.noteQualityBps(qid, ((Number) bw).longValue());
+                    n++;
+                }
+            }
+            // 大小（用于判断"大文件禁止换 host"）
+            if (sizes != null) {
+                Object sz = sizes.get(key);
+                if (sz instanceof Number && ((Number) sz).longValue() > 0) {
+                    CdnRacer.noteQualitySize(qid, ((Number) sz).longValue());
+                }
+            }
         }
         if (n > 0 && Recon.first("DASH:QBPS", String.valueOf(n))) {
             Recon.note("DASH:QBPS", "已登记 " + n + " 个档位的真实码率"
