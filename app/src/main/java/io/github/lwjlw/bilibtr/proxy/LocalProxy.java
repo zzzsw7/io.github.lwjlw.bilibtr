@@ -352,6 +352,11 @@ public final class LocalProxy {
             if (!isOkStatus(status) && switchedHost) {
                 Recon.note("PROXY:FALLBACK", "换节点 " + Recon.hostOf(upUrl)
                         + " 返回 " + status.trim() + " → 回退原地址重试");
+                // ★ 2026-12-02：416 说明该节点**没有这个档位**（4K 只在部分节点）
+                //   记下来，之后选路直接跳过它，避免反复 416→回退→再 416 的死循环。
+                if (codeOf(status) == 416) {
+                    CdnRacer.markBadHostQuality(upUrl);
+                }
                 UpstreamPool.discard(upstream);
                 upstream = null;
                 upUrl = original;

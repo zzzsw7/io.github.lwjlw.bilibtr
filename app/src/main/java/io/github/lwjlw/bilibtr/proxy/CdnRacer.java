@@ -511,16 +511,6 @@ public final class CdnRacer {
             String anchor = Recon.hostOf(current);
             if (anchor == null) return current;
 
-            if (isBigFile(current)) {
-                if (Recon.first("CDN:BIGFILE-KEEP", anchor)) {
-                    Recon.note("CDN:BIGFILE-KEEP", "大文件不换 host（原始 "
-                            + shortHost(anchor) + "）→ 只用并发加速");
-                }
-                activeHost = anchor;
-                noteUsed(current, current);
-                return current;
-            }
-
             if (cands.size() < 2) return current;
             String key = keyOf(cands);
 
@@ -762,7 +752,48 @@ public final class CdnRacer {
         QUALITY_SIZE.put(qualityId, bytes);
     }
 
-    /** 这个 URL 对应的档位是否是大文件（禁止换 host）。未知时按"小"处理。 */
+    /**
+     * **坏节点记忆**：`host|档位ID` → 该 host 对这个档位不可用（曾返回 416）。
+     *
+     * <p>2026-12-02 加。背景：4K 档位在部分节点上不存在或只挂了残缺副本，
+     * 请求到那里就 416 Requested Range Not Satisfiable
+     * （实测 4.3GB 处请求 mirror14b / 302ppio 都 416）。</p>
+     *
+     * <p>方案选择：**不一刀切禁止换 host**（那会失去"卡了换更快节点"的核心能力），
+     * 而是精准记住"哪个节点对哪个档位不行"，之后选路直接跳过它。
+     * 第一次可能踩一次 416 并回退，之后永不重复。</p>
+     */
+    private static final java.util.Set<String> BAD_HOST_QID =
+            java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+
+    /** 标记某 host 对某档位不可用。由 LocalProxy 在收到 416 时调用。 */
+    public static void markBadHostQuality(String url) {
+        try {
+            String host = Recon.hostOf(url);
+            String qid = qualityIdOf(url);
+            if (host == null || qid == null) return;
+            String k = host + "|" + qid;
+            if (BAD_HOST_QID.add(k)) {
+                Recon.note("CDN:BAD-MARK", host + " 对档位 " + qid
+                        + " 不可用（416），后续选路跳过它");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 这个 host 对该 URL 的档位是否已知不可用。 */
+    static boolean isBadForQuality(String url) {
+        try {
+            String host = Recon.hostOf(url);
+            String qid = qualityIdOf(url);
+            if (host == null || qid == null) return false;
+            return BAD_HOST_QID.contains(host + "|" + qid);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 这个 URL 对应的档位是否是大文件（仅用于诊断，不再据此禁止换 host）。 */
     public static boolean isBigFile(String url) {
         try {
             String qid = qualityIdOf(url);
@@ -1019,6 +1050,8 @@ public final class CdnRacer {
             if (CdnCandidates.isUnstableSource(u)) continue;
             String samePath = CdnCandidates.swapHost(current, h);
             if (samePath == null) continue;
+            // 跳过"对该档位曾 416"的节点
+            if (isBadForQuality(samePath)) continue;
             if (Recon.first("CDN:STABLE-FB", h)) {
                 Recon.note("CDN:STABLE-FB", "原地址 " + shortHost(Recon.hostOf(current))
                         + " 是不稳定源 → 换成同路径的 " + shortHost(h));
@@ -1215,7 +1248,10 @@ public final class CdnRacer {
     private static String urlWithHost(List<String> cands, String host) {
         if (host == null) return null;
         for (String u : cands) {
-            if (host.equals(Recon.hostOf(u))) return u;
+            if (!host.equals(Recon.hostOf(u))) continue;
+            // 该节点对这个档位曾 416 → 不能选
+            if (isBadForQuality(u)) continue;
+            return u;
         }
         return null;
     }
