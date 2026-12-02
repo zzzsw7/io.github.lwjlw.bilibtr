@@ -250,6 +250,29 @@ public final class LocalProxy {
                     int concMax = ProxyConfig.concurrency();
                     double tgt = CdnRacer.targetBps(upUrl) * PlaySpeed.activeSpeed();
                     int conc = ConnSpeed.desired(tgt, concMax);
+
+                    // ★ 2026-12-02：**大块请求强制并发**，不信自适应。
+                    //
+                    // 实测 4K：播放器一次要 40MB 的 Range
+                    //   17:00:29 [PROXY:REQ] range=bytes=28702518-69260578
+                    //   17:00:48 [PROXY:RSP] 206 len=40558061 ms=19400   ← 19.4 秒
+                    // 而当时 [CONC:SNAP] 显示"并发 0 条" —— 因为自适应按**吞吐**判断：
+                    // 单连接 4.5MB/s 已超目标 3.09MB/s，于是认为"不需要并发"。
+                    // 但吞吐够不等于延迟可接受：40MB 单连接要 19 秒，播放器等不起，
+                    // 表现就是画面卡、声音跟着断。
+                    //
+                    // 所以按分片大小兜底：块越大，至少切越多条，
+                    // 把"单块延迟"压到播放器能接受的范围。
+                    int floor = bigBlockMinConc(len);
+                    if (floor > conc) {
+                        conc = Math.min(floor, concMax);
+                        if (Recon.first("PROXY:BIGCONC", len + "_" + conc)) {
+                            Recon.note("PROXY:BIGCONC", "大块 " + (len / 1048576)
+                                    + "MB → 强制并发 " + conc + " 条（自适应只给了 "
+                                    + ConnSpeed.desired(tgt, concMax) + "）");
+                        }
+                    }
+
                     if (conc > 1 && len >= ProxyConfig.minSplit() && !RangeFetcher.degraded()) {
                         long t0s = SystemClock.elapsedRealtime();
                         int rc = RangeFetcher.streamRange(upUrl, headers, cr[0], cr[1], conc, 0L, out);
@@ -453,6 +476,20 @@ public final class LocalProxy {
         return "connection".equals(k) || "keep-alive".equals(k) || "proxy-connection".equals(k)
                 || "te".equals(k) || "trailer".equals(k) || "upgrade".equals(k)
                 || "proxy-authorization".equals(k);
+    }
+
+    /**
+     * 大块 Range 的最小并发数。
+     *
+     * <p>单块越大，单连接耗时越久；4K 的 40MB 块单连接要 19 秒，播放器等不起。
+     * 这里按块大小给一个下限，调用方再与用户配置的上限取小。</p>
+     */
+    static int bigBlockMinConc(long len) {
+        if (len >= 32L * 1024 * 1024) return 8;   // ≥32MB → 8 条
+        if (len >= 16L * 1024 * 1024) return 6;   // ≥16MB → 6 条
+        if (len >= 8L * 1024 * 1024) return 4;    // ≥8MB  → 4 条
+        if (len >= 4L * 1024 * 1024) return 2;    // ≥4MB  → 2 条
+        return 1;
     }
 
     private static int codeOf(String statusLine) {
