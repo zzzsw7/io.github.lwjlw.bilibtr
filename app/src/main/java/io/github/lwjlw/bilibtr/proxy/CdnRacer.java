@@ -761,10 +761,17 @@ public final class CdnRacer {
      *
      * <p>方案选择：**不一刀切禁止换 host**（那会失去"卡了换更快节点"的核心能力），
      * 而是精准记住"哪个节点对哪个档位不行"，之后选路直接跳过它。
-     * 第一次可能踩一次 416 并回退，之后永不重复。</p>
+     * 第一次可能踩一次 416 并回退，之后十分钟内不再选它。</p>
+     *
+     * <p>为什么必须有 TTL：偶发的 416（上游瞬时故障、请求正好越过文件尾）如果永久生效，
+     * 这个节点在本进程里就再也用不上了，候选池越用越小 —— 那正是
+     * "不能牺牲换节点能力" 要避免的事。十分钟后自动解禁，再试一次。</p>
      */
-    private static final java.util.Set<String> BAD_HOST_QID =
-            java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private static final java.util.Map<String, Long> BAD_HOST_QID =
+            new ConcurrentHashMap<String, Long>();
+
+    /** 坏节点记忆的有效期：过期后允许再试一次（见下面为什么必须有 TTL）。 */
+    private static final long BAD_HOST_TTL_MS = 10L * 60 * 1000;
 
     /** 标记某 host 对某档位不可用。由 LocalProxy 在收到 416 时调用。 */
     public static void markBadHostQuality(String url) {
@@ -773,7 +780,8 @@ public final class CdnRacer {
             String qid = qualityIdOf(url);
             if (host == null || qid == null) return;
             String k = host + "|" + qid;
-            if (BAD_HOST_QID.add(k)) {
+            Long prev = BAD_HOST_QID.put(k, System.currentTimeMillis() + BAD_HOST_TTL_MS);
+            if (prev == null) {
                 Recon.note("CDN:BAD-MARK", host + " 对档位 " + qid
                         + " 不可用（416），后续选路跳过它");
             }
@@ -787,7 +795,12 @@ public final class CdnRacer {
             String host = Recon.hostOf(url);
             String qid = qualityIdOf(url);
             if (host == null || qid == null) return false;
-            return BAD_HOST_QID.contains(host + "|" + qid);
+            String k = host + "|" + qid;
+            Long expireAt = BAD_HOST_QID.get(k);
+            if (expireAt == null) return false;
+            if (System.currentTimeMillis() < expireAt) return true;
+            BAD_HOST_QID.remove(k);    // 过期 → 放行，允许再试
+            return false;
         } catch (Throwable t) {
             return false;
         }
