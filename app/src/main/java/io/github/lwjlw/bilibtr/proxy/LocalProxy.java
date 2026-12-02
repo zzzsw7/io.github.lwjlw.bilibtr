@@ -172,6 +172,10 @@ public final class LocalProxy {
             //（大陆 8 + 海外 4 全在表里）。谁实测快用谁，不做地理偏好。
             // 没有候选 id 时也照样能跑（靠换 host 变体）。
             String pick = CdnRacer.resolve(queryParam(target, "id"), original, headers);
+            // ★ 统一兜底：resolve() 有多处 return，漏掉的分支会把裸 IP 交出来
+            //   （实测 120.237.56.187 反复 416）。这里再过一道，
+            //   确保最终地址不是不稳定源；换 host 时保持 path 不变。
+            pick = CdnRacer.stabilizeUrl(pick);
             // 是否真的换了 host —— 换过才需要"失败回退原地址"（见下面的 FALLBACK）
             boolean switchedHost = false;
             if (pick != null && !pick.equals(original)) {

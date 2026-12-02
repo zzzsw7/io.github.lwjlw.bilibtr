@@ -952,16 +952,42 @@ public final class CdnRacer {
         if (current == null) return current;
         if (!CdnCandidates.isUnstableSource(current)) return current;
         if (cands == null || cands.isEmpty()) return current;
+
+        // ⚠️ 2026-12-02 严重修正：**必须保持 path 不变，只换 host**。
+        //
+        // 原实现直接 `return u`（候选里的整条 URL），而候选池是**视频级**的
+        // （lastCands 里混着 264/265/audio 各路流）。当 current 是音频流
+        // `-30280.m4s`、候选里第一个稳定源却是视频 `-30121.m4s` 时，
+        // 它就把**视频 URL 返回给音频请求** → 播放器拿视频数据当音频解码
+        // → 直接没声音；同理也可能拿错档位（表现就是"清晰度不对"）。
+        //
+        // 正确做法：借候选里的**主机名**，用当前 URL 的 path 重建地址。
         for (String u : cands) {
-            if (u == null || u.equals(current)) continue;
-            if (isUnstableUrl(u)) continue;
-            if (Recon.first("CDN:STABLE-FB", Recon.hostOf(u))) {
+            String h = Recon.hostOf(u);
+            if (h == null) continue;
+            if (CdnCandidates.isUnstableSource(u)) continue;
+            String samePath = CdnCandidates.swapHost(current, h);
+            if (samePath == null) continue;
+            if (Recon.first("CDN:STABLE-FB", h)) {
                 Recon.note("CDN:STABLE-FB", "原地址 " + shortHost(Recon.hostOf(current))
-                        + " 是不稳定源 → 回退改用 " + shortHost(Recon.hostOf(u)));
+                        + " 是不稳定源 → 换成同路径的 " + shortHost(h));
             }
-            return u;
+            return samePath;
         }
         return current;
+    }
+
+    /**
+     * 统一兜底：不管 resolve() 从哪个分支返回，最后都过一遍这里，
+     * 确保不会把"不稳定源"（纯 IP / 302ppio / 带端口）交给上游。
+     *
+     * <p>以 resolve() 有多处 return，之前只在部分分支调 stableFallback，
+     * 漏掉的分支仍会返回裸 IP（实测 120.237.56.187 反复 416）。</p>
+     */
+    public static String stabilizeUrl(String url) {
+        if (url == null) return null;
+        if (!CdnCandidates.isUnstableSource(url)) return url;
+        return stableFallback(lastCands, url);
     }
 
     /** 与 CdnCandidates.isUnstableSource 同口径（这里只对 URL 判，避免多一次 hostOf）。 */
