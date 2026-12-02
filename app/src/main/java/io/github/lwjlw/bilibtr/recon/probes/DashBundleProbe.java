@@ -100,8 +100,6 @@ public final class DashBundleProbe {
     private static final String KEY_SIZE = "dash_size";
     private static final String KEY_BANDWIDTH = "dash_bandwidth";
     private static final String KEY_FD = "dash_fd";
-    private static final String KEY_DRM_TYPE = "dash_drm_type";
-    private static final String KEY_DRM_KID = "dash_drm_kid";
 
     private DashBundleProbe() {
     }
@@ -153,7 +151,6 @@ public final class DashBundleProbe {
     static void rewrite(String tag, Bundle root) {
         int urls = 0;
         int skippedFd = 0;
-        int skippedDrm = 0;
 
         for (String streamKey : STREAM_KEYS) {
             Bundle stream = getBundle(root, streamKey);
@@ -169,26 +166,11 @@ public final class DashBundleProbe {
                 continue;
             }
 
-            // ★ 2026-12-02：**加密流（DRM）整条跳过，绝不改写**。
-            //
-            // 实测（充电视频）：起播正常（videoFirstFrameMs=352）→ 播约 6 秒
-            // → playerPosition 归零 → 黑屏。而代理侧数据完全正常
-            // （206 + CACHE-HIT 持续）。典型现象是 DRM 在"探测期"结束后拒绝输出明文。
-            //
-            // 原因：解密链路要求 URL 完整性与 drm_kid 绑定。我们换成
-            //   127.0.0.1:port/media?u=<base64>
-            // 虽在 base64 里保留了原地址，但播放器/解密模块拿到的 URL 字符串已经变了，
-            // 解密失败 → 拿不到明文 → 黑屏。
-            //
-            // 判据：同一路流的 dash_drm_type / dash_drm_kid 只要有一个非空即视为加密。
-            if (hasDrm(stream)) {
-                skippedDrm++;
-                if (Recon.first("DASH:SKIPDRM", streamKey)) {
-                    Recon.note("DASH:SKIPDRM",
-                            streamKey + " 是 DRM 加密流，跳过改写（否则会黑屏）");
-                }
-                continue;
-            }
+            // 注：2026-12-02 曾在此处加过「DRM 流跳过」，后已撤除。
+            //   当时把充电视频黑屏归因于改写破坏解密，但证据推翻了：
+            //   黑屏时 URL 是原始 CDN 地址、代理零请求，关掉模块仍黑屏
+            //   → 属服务端权限限制（无试看只下发密文），与改写无关。
+            //   没有证据表明"有权限的 DRM 流不能改写"，就不该预先牺牲加速。
 
             // 先把三组 URL 容器里的候选收集起来，合成候选池（同一路流的 base 与 backup
             // 内容相同、签名不同，正是竞速要的那组）。
@@ -205,11 +187,10 @@ public final class DashBundleProbe {
             if (streamChanged > 0) verifySizeContract(stream, streamKey);
         }
 
-        if (urls > 0 || skippedFd > 0 || skippedDrm > 0) {
+        if (urls > 0 || skippedFd > 0) {
             Recon.note("DASH:REWRITE", tag
                     + " 改写 " + urls + " 个 URL"
                     + (skippedFd > 0 ? "，跳过 " + skippedFd + " 条 fd 流" : "")
-                    + (skippedDrm > 0 ? "，跳过 " + skippedDrm + " 条 DRM 流" : "")
                     + "，候选池 " + (urls > 0 ? "已登记" : "无"));
         }
     }
@@ -294,29 +275,6 @@ public final class DashBundleProbe {
         try {
             Bundle fd = stream.getBundle(KEY_FD);
             return fd != null && fd.size() > 0;
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    /**
-     * 这条流是否是 DRM 加密流。
-     *
-     * <p>判据：`dash_drm_type` 与 `dash_drm_kid` 只要有一个非空就当作加密。</p>
-     *
-     * <p>为什么宁严勿松：DRM 流一旦改写 URL 就会黑屏（解密链路要求 URL 与 kid 绑定），
-     * 而漏判的代价是"这个视频没加速"，误判的代价是"这个视频看不了"。
-     * 后者严重得多，所以只要出现任何 DRM 痕迹就跳过。</p>
-     */
-    private static boolean hasDrm(Bundle stream) {
-        try {
-            Bundle type = stream.getBundle(KEY_DRM_TYPE);
-            if (type != null && type.size() > 0) return true;
-        } catch (Throwable ignored) {
-        }
-        try {
-            Bundle kid = stream.getBundle(KEY_DRM_KID);
-            return kid != null && kid.size() > 0;
         } catch (Throwable t) {
             return false;
         }

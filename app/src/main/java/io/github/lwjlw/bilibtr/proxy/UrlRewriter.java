@@ -36,42 +36,41 @@ public final class UrlRewriter {
      */
     public static String proxyUrl(String original, String poolId) {
         if (original == null || original.length() < 16) return null;
-        // ★ 2026-12-02：**IJK 内部协议包装串整条放行，绝不改写**。
+        // ★ 2026-12-02：IJK 协议包装串（P2P 流）的处理。
         //
-        // 实测黑屏根因（B站 8.14.0 的 P2P 流）：
-        //   播放器给的串是
-        //     ijkio:cache:ffio:ijkhttphook:ijkp2p:http://upos-sz-302ppio.../xxx-1-448.mp4
-        //   rewriteText 用 indexOf("http") 扫描，**先命中了 `ijkhttphook` 里的 `http`**，
-        //   把 "httphook:ijkp2p:http://..." 整段当成 URL 去替换，结果变成
+        // 实测黑屏根因（v6 及更早）：
+        //   rewriteText 用 indexOf("http") 扫描，先命中了 `ijkhttphook` 里的 `http`，
+        //   把 "httphook:ijkp2p:http://..." 整段当 URL 替换，得到
         //     ijkio:cache:ffio:ijkhttp://127.0.0.1:20388/media?u=...
-        //   `ijkhttphook:` 被劈成 `ijk` + 代理地址 → 协议链断裂 → IJK 读不到任何数据 → 黑屏。
+        //   `ijkhttphook:` 被劈成 `ijk` + 代理地址 → 协议链断裂 → 黑屏。
         //
-        // 为什么不干脆改内层 http：`ijkp2p:` 层需要原始 CDN 地址做节点发现/打洞，
-        // 换成 127.0.0.1 会让 P2P 失效（等于把它降级成普通 HTTP）。
-        // 这类流交给 IJK 自己处理更稳妥——它们本来也不是多 CDN 加速的目标。
+        // 现在的行为分两种（由 `btr.conf` 的 p2p= 控制，默认 false 保守）：
+        //   - 关闭（默认）：整条放行，不加速，换取稳定。
+        //   - 打开：剥掉 `ijkp2p:` 层，只保留外层其它前缀 + 内层 http 改写为代理，
+        //     从而绕开 P2P 走多 CDN 加速。副作用未知，仅供试验。
+        String p2pStripped = null;
         if (isIjkProtocolChain(original)) {
-            if (Recon.first("REWRITE:SKIP-IJK", Recon.sanitize(original))) {
-                Recon.note("REWRITE:SKIP-IJK",
-                        "IJK 协议串，跳过改写：" + Recon.clip(original, 80));
+            if (!ProxyConfig.proxyP2p()) {
+                if (Recon.first("REWRITE:SKIP-IJK", Recon.sanitize(original))) {
+                    Recon.note("REWRITE:SKIP-IJK",
+                            "P2P 流，跳过改写（p2p=false）：" + Recon.clip(original, 80));
+                }
+                return null;
             }
-            return null;
-        }
-        // ★ 2026-12-02：**DRM 加密流整条放行，绝不改写**。
-        //
-        // 实测（充电视频）：起播正常（videoFirstFrameMs=352）→ 播约 6 秒
-        // → playerPosition 归零 → 黑屏。代理侧数据完全正常（206 + CACHE-HIT 持续），
-        // 说明不是取不到数据，而是解密失败。
-        //
-        // 解密链路要求 URL 与 drm_kid 绑定；换成 127.0.0.1 后字符串变了 → 解密失败。
-        // 这里做最后一道保险（DashBundleProbe 已在 Bundle 层按 drm 字段拦过，
-        // 但 9.x 的 String[] 通道没有那些字段，只能靠 URL 特征判断）。
-        if (isDrmUrl(original)) {
-            if (Recon.first("REWRITE:SKIP-DRM", Recon.sanitize(original))) {
-                Recon.note("REWRITE:SKIP-DRM",
-                        "DRM 地址，跳过改写：" + Recon.clip(Recon.sanitize(original), 100));
+            // p2p=true：剥掉 ijkp2p: 层，得到可改写的普通链
+            p2pStripped = stripP2pLayer(original);
+            if (p2pStripped == null || p2pStripped.equals(original)) {
+                if (Recon.first("REWRITE:P2P-FAIL", Recon.sanitize(original))) {
+                    Recon.note("REWRITE:P2P-FAIL",
+                            "P2P 流剥离失败，按原样放行：" + Recon.clip(original, 80));
+                }
+                return null;
             }
-            return null;
+            original = p2pStripped;
         }
+        // 注：2026-12-02 这里曾加过 isDrmUrl() 判断把 DRM 地址整条放行，现已移除。
+        //   理由同上：充电视频黑屏经查是服务端权限限制（无试看只给密文），
+        //   与改写无关，不应为此牺牲有权限内容的加速。
         // ★ 2026-12-01：先解包"我们的代理地址被换回 CDN 主机名"的形态（见 unwrapProxy）
         original = unwrapProxy(original);
         if (original == null || original.length() < 16) return null;
@@ -87,38 +86,23 @@ public final class UrlRewriter {
     }
 
     /**
-     * 是否是 DRM 加密流的地址。
+     * 剥掉 `ijkp2p:` 层，得到可以直接改写的普通协议串。
      *
-     * <p>URL 层面的可判据（B站 的加密内容会用这些特征）：</p>
-     * <ul>
-     *   <li>`.m4s` 路径里带 `drm` / `enc` 标记；</li>
-     *   <li>query 里带 `drm` / `kid` / `hdnts`（Akamai 的 DRM token）。</li>
-     * </ul>
+     * <pre>
+     *   ijkio:cache:ffio:ijkhttphook:ijkp2p:http://原始地址
+     *   → ijkio:cache:ffio:ijkhttphook:http://原始地址
+     * </pre>
      *
-     * <p>宁严勿松：漏判 = 这个视频少一层加速；误判 = 这个视频黑屏看不了。
-     * 后者严重得多。</p>
+     * 找不到 `ijkp2p:` 就返回 null（调用方据此放行，不冒险改写）。
      */
-    static boolean isDrmUrl(String url) {
-        if (url == null) return false;
-        int q = url.indexOf('?');
-        // 只看 path 部分判断路径标记，避免 query 里的随机串误命中
-        String path = (q > 0 ? url.substring(0, q) : url).toLowerCase();
-        if (path.contains("/drm/") || path.contains("_drm.") || path.endsWith("/drm")) return true;
-        // `.enc.mp4` / `.enc.m4s` 这类
-        if (path.endsWith(".enc") || path.contains(".enc.")) return true;
-        // query 里的 DRM 签名参数（Akamai hdnts、kid）
-        if (q > 0) {
-            String query = url.substring(q + 1).toLowerCase();
-            for (String kv : query.split("&")) {
-                int e = kv.indexOf('=');
-                String k = e > 0 ? kv.substring(0, e) : kv;
-                if ("kid".equals(k) || "hdnts".equals(k) || "drm_type".equals(k)
-                        || "drm_kid".equals(k)) {
-                    return true;
-                }
-            }
-        }
-        return false;
+    static String stripP2pLayer(String s) {
+        if (s == null) return null;
+        String marker = "ijkp2p:";
+        int i = s.indexOf(marker);
+        if (i < 0) return null;
+        String out = s.substring(0, i) + s.substring(i + marker.length());
+        // 剥完必须还有真实 URL，否则没意义
+        return indexOfRealUrl(out, 0) >= 0 ? out : null;
     }
 
     /**
@@ -178,7 +162,16 @@ public final class UrlRewriter {
         // ★ 2026-12-02：整串是 IJK 协议包装时直接放行（见 proxyUrl 的说明）。
         //   放在这里而不是只放 proxyUrl 里，是因为下面 indexOf("http") 的扫描
         //   会先命中 `ijkhttphook` 里的 `http`，把协议链劈坏（黑屏根因）。
-        if (isIjkProtocolChain(s)) return s;
+        //
+        //   p2p=false（默认）：整串放行，不改写。
+        //   p2p=true：剥掉 ijkp2p: 层后继续走下面的正常改写流程。
+        //   （这里用赋值而不是递归调用，避免 strip→rewrite→strip 的重复剥离。）
+        if (isIjkProtocolChain(s)) {
+            if (!ProxyConfig.proxyP2p()) return s;
+            String stripped = stripP2pLayer(s);
+            if (stripped == null) return s;
+            s = stripped;
+        }
 
         int p0 = indexOfRealUrl(s, 0);
         if (p0 < 0) return s;

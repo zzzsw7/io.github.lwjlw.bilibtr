@@ -100,6 +100,25 @@ public final class ProxyConfig {
      * 想验证"自动选节点到底有没有用"，把它关掉即可，不必整个关掉加速。
      */
     private static volatile boolean autoPick = true;
+
+    /**
+     * 是否让 **P2P 流**（`ijkp2p:` 包装的 .mp4）也走代理。
+     *
+     * 默认 **false（保守）**：这类流的协议链是
+     * <pre>
+     *   ijkio:cache:ffio:ijkhttphook:ijkp2p:http://原始CDN地址
+     * </pre>
+     * 改写内层 http 会让 `ijkp2p:` 层失去原始地址（它需要真实地址做节点发现与 NAT 打洞），
+     * 所以默认整条放行、不加速，换取稳定播放。
+     *
+     * 打开后（激进）会把 `ijkp2p:` 层剥掉，只留
+     * `ijkio:cache:ffio:ijkhttphook:http://127.0.0.1:port/media...`，
+     * 从而绕开 P2P 直接走多 CDN 加速。
+     * ⚠️ 副作用未知，可能引起播放异常 —— 只在你想试验时打开。
+     *
+     * 配置：`btr.conf` 里 `p2p=true`
+     */
+    private static volatile boolean proxyP2p = false;
     /**
      * 因卡顿自动换节点时，是否弹 Toast 告知用户（{@link ToastNotifier}）。
      *
@@ -288,6 +307,12 @@ public final class ProxyConfig {
         return autoPick;
     }
 
+    /** 是否让 P2P 流也走代理（默认 false，见 {@link #proxyP2p} 的说明）。 */
+    public static boolean proxyP2p() {
+        reloadIfStale();
+        return proxyP2p;
+    }
+
     /** 是否允许弹 Toast 提示（换节点时）。 */
     public static boolean toastEnabled() {
         reloadIfStale();
@@ -328,6 +353,7 @@ public final class ProxyConfig {
             boolean ball = true;
             boolean recon = false;
             boolean autoPickV = true;
+            boolean proxyP2pV = false;
             boolean toastV = false;
             int fwm = DEFAULT_FIRST_WATER_MS;
             int nwm = DEFAULT_NEXT_WATER_MS;
@@ -381,6 +407,8 @@ public final class ProxyConfig {
                         ball = "true".equalsIgnoreCase(v) || "1".equals(v);
                     } else if ("autopick".equals(k)) {
                         autoPickV = "true".equalsIgnoreCase(v) || "1".equals(v);
+                    } else if ("p2p".equals(k)) {
+                        proxyP2pV = "true".equalsIgnoreCase(v) || "1".equals(v);
                     } else if ("toast".equals(k)) {
                         toastV = "true".equalsIgnoreCase(v) || "1".equals(v);
                     } else if ("firstms".equals(k)) {
@@ -425,6 +453,7 @@ public final class ProxyConfig {
             ballEnabled = ball;
             reconProbes = recon;
             autoPick = autoPickV;
+            proxyP2p = proxyP2pV;
             toast = toastV;
             firstWaterMs = fwm;
             nextWaterMs = nwm;
@@ -470,6 +499,7 @@ public final class ProxyConfig {
         if ((v = ConfigServer.live("maxbufs")) != null) maxBufferS = parseInt(v, maxBufferS);
         if ((v = ConfigServer.live("ball")) != null) ballEnabled = "true".equalsIgnoreCase(v) || "1".equals(v);
         if ((v = ConfigServer.live("autopick")) != null) autoPick = "true".equalsIgnoreCase(v) || "1".equals(v);
+        if ((v = ConfigServer.live("p2p")) != null) proxyP2p = "true".equalsIgnoreCase(v) || "1".equals(v);
         if ((v = ConfigServer.live("toast")) != null) toast = "true".equalsIgnoreCase(v) || "1".equals(v);
         if ((v = ConfigServer.live("recon")) != null) reconProbes = "true".equalsIgnoreCase(v) || "1".equals(v);
         if ((v = ConfigServer.live("speed")) != null) {
