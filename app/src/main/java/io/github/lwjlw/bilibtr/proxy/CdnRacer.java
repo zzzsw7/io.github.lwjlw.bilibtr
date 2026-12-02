@@ -418,8 +418,33 @@ public final class CdnRacer {
         return SPEEDTEST.get(host);
     }
 
+    /**
+     * 当前候选节点列表（给界面用）。
+     *
+     * ⚠️ 2026-12-02 修：原先直接 `return lastCands`。
+     * 但 B站 是**多进程**的：`lastCands` 只在真正处理媒体请求的进程里被赋值，
+     * 而界面的 `/info` 请求可能落在别的进程（例如 :pushservice）。
+     *
+     * 那个进程的 `lastCands` 是空列表 → 界面 `hosts` 永远为空，
+     * **但测速却跑得起来**：因为 `speedTestAll()` 里有一条兜底
+     * （`lastCands` 为空时改读 `btr-cands.txt`，见该方法 272 行）。
+     * 两条路径数据源不一致，就出现了"测速 15/15 正常、节点列表空白"的怪现象。
+     *
+     * 现在这里也用同一套兜底：本进程没有就从落盘文件读。
+     * 只读不写，避免把别的进程正在更新的列表覆盖掉。
+     */
     public static java.util.List<String> candidates() {
-        return lastCands;
+        java.util.List<String> cur = lastCands;
+        if (cur != null && !cur.isEmpty()) return cur;
+        java.util.List<String> fromFile = readCandsFile();
+        if (!fromFile.isEmpty()) {
+            if (Recon.first("CDN:CANDS-FILE", "file")) {
+                Recon.note("CDN:CANDS-FILE",
+                        "本进程无候选，界面改用落盘的 " + fromFile.size() + " 个节点");
+            }
+            return fromFile;
+        }
+        return cur == null ? java.util.Collections.emptyList() : cur;
     }
 
     public static String lastUrl() {
