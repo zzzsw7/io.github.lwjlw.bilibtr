@@ -83,7 +83,7 @@ fun SettingsScreen(activity: ComponentActivity) {
         while (true) {
             val tick = withContext(Dispatchers.IO) {
                 val stats = ConfigClient.fetchStats()
-                val info = ConfigClient.fetchInfo()
+                val info = ConfigClient.fetchInfoMerged()
                 val ok = stats.isNotBlank() || ConfigClient.ping()
                 Triple(stats, info, ok)
             }

@@ -27,6 +27,26 @@ import io.github.lwjlw.bilibtr.recon.Recon;
  * **回环 TCP 没有任何这类限制**：任何进程都能连 `127.0.0.1`，
  * 不需要权限、不需要可见性 —— 代理本身也是靠这个跑起来的。
  *
+ * ## ⚠️ 多进程端口分配（2026-12-02 修）
+ *
+ * 原先这里写死 `PORT = 18889`，但 **B站 是 5 个进程**
+ * （`tv.danmaku.bili` / `:pushservice` / `:ijkservice` / `:download` / `:web`），
+ * 每个进程都会调 `start()`，于是只有一个能绑上：
+ *
+ * ```
+ * 09:06:30 [PROBE] ConfigServer 已启动：18889      ← 1 个成功
+ * 09:06:33 [CFG:ERR] EADDRINUSE                   ← 其余 4 个全失败
+ * ```
+ *
+ * 后果是灾难性的：**抢到端口的那个进程未必在播放**。
+ * 而 `StatsPusher` 里 `LocalProxy.totalBytes()` 是进程内静态计数器，
+ * 没在播放的进程它永远是 0 → `if (bytes > 0)` 不成立 → 面板一次都不更新。
+ *
+ * 所以改成**按进程哈希分配端口**：`18889 + (pid % 16)`。
+ * 每个进程绑自己的端口，互不冲突；界面侧依次探测
+ * 18889..18904，取第一个 `/ping` 有响应的，并且优先选 `/stats` 有数据的那个
+ * （有数据的才是真正在播放的进程）。见 {@link #PORT_BASE} / {@link #PORT_SPAN}。
+ *
  * ## 协议（故意不用 JSON，注入侧不引任何库）
  * | 方法 | 路径 | 说明 |
  * | --- | --- | --- |
@@ -34,12 +54,22 @@ import io.github.lwjlw.bilibtr.recon.Recon;
  * | GET | `/config` | 返回当前生效设置，每行 `key=value` |
  * | POST | `/config` | 请求体每行 `key=value`，直接覆盖生效 |
  * | GET | `/stats` | 返回测速 JSON（给面板用） |
- *
- * 端口固定 **18889**（代理端口 +1 易冲突，干脆独立固定）。
+ * | GET | `/info` | 当前流 + 候选节点（给节点列表用） |
+ * | GET | `/pid` | 返回本进程 pid 与端口（界面用来识别"哪个进程在播放"） |
  */
 public final class ConfigServer {
 
-    public static final int PORT = 18889;
+    /** 端口基址。界面侧要跟这里保持一致。 */
+    public static final int PORT_BASE = 18889;
+
+    /** 端口区间大小（必须 ≥ B站 进程数，且留余量）。 */
+    public static final int PORT_SPAN = 16;
+
+    /** 兼容旧调用：默认端口（单进程/探测失败时用）。 */
+    public static final int PORT = PORT_BASE;
+
+    /** 本进程实际绑定的端口（未绑定则为 0）。 */
+    private static volatile int boundPort = 0;
 
     /** 界面推过来的覆盖值（优先级最高，压过文件和 provider）。 */
     private static final Map<String, String> LIVE = new LinkedHashMap<>();
@@ -53,9 +83,17 @@ public final class ConfigServer {
         if (!STARTED.compareAndSet(false, true)) return;
         Thread t = new Thread(() -> {
             ServerSocket ss = null;
+            int port = 0;
             try {
-                ss = new ServerSocket(PORT, 8, InetAddress.getByName("127.0.0.1"));
-                Recon.note("PROBE", "ConfigServer 已启动：http://127.0.0.1:" + PORT + "（界面用它读写设置）");
+                ss = bindAny();
+                if (ss == null) {
+                    Recon.note("CFG:ERR", "ConfigServer 所有端口都被占用，放弃（界面将看不到本进程数据）");
+                    return;
+                }
+                port = ss.getLocalPort();
+                boundPort = port;
+                Recon.note("PROBE", "ConfigServer 已启动：http://127.0.0.1:" + port
+                        + " pid=" + android.os.Process.myPid() + "（界面用它读写设置）");
                 while (true) {
                     final Socket c = ss.accept();
                     Thread w = new Thread(() -> handle(c), "btr-cfg");
@@ -69,10 +107,41 @@ public final class ConfigServer {
                     if (ss != null) ss.close();
                 } catch (Throwable ignored) {
                 }
+                if (port != 0 && port == boundPort) boundPort = 0;
             }
         }, "btr-cfg-server");
         t.setDaemon(true);
         t.start();
+    }
+
+    /** 本进程绑定的端口；未绑上返回 0。 */
+    public static int port() {
+        return boundPort;
+    }
+
+    /**
+     * 在 [PORT_BASE, PORT_BASE+PORT_SPAN) 里挑一个能绑上的端口。
+     *
+     * <p>优先用「pid 哈希」算出来的那个，这样同一进程每次启动端口稳定（便于排查）；
+     * 撞了就往后再找，保证每个进程都能绑上一个，而不是像以前那样
+     * 只有一个进程成功、其余全 `EADDRINUSE`。</p>
+     */
+    private static ServerSocket bindAny() {
+        int pid = android.os.Process.myPid();
+        int preferred = PORT_BASE + Math.floorMod(pid, PORT_SPAN);
+        for (int i = 0; i < PORT_SPAN; i++) {
+            int p = PORT_BASE + ((preferred - PORT_BASE + i) % PORT_SPAN);
+            try {
+                ServerSocket ss = new ServerSocket();
+                ss.setReuseAddress(true);
+                ss.bind(new java.net.InetSocketAddress(
+                        InetAddress.getByName("127.0.0.1"), p), 8);
+                return ss;
+            } catch (Throwable ignored) {
+                // 该端口被占（可能是别的 B站 进程），试下一个
+            }
+        }
+        return null;
     }
 
     // ------------------------------------------------------------------ 生效值
@@ -341,6 +410,14 @@ public final class ConfigServer {
                 resp = infoJson();
             } else if (path.equals("/ping")) {
                 resp = "ok\n";
+            } else if (path.equals("/pid")) {
+                // 界面用它确认"这个端口是哪个进程、有没有在播放"，
+                // 用于从 PORT_BASE..PORT_BASE+PORT_SPAN 里挑对的那个。
+                resp = "pid=" + android.os.Process.myPid()
+                        + "\nport=" + boundPort
+                        + "\nbytes=" + LocalProxy.totalBytes()
+                        + "\nrequests=" + LocalProxy.totalRequests()
+                        + "\n";
             } else if (path.equals("/speedtest")) {
                 CdnRacer.speedTestAll();
                 resp = "ok\n";

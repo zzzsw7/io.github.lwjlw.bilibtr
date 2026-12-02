@@ -43,12 +43,16 @@ public final class StatsPusher {
                     // ★ 缓冲上限：当前视频的码率可能和初始化时不同 → 变了就重新下发
                     //   （"秒数 × 码率"和"储存大小"取较大者，见 BufferTuneProbe.reassertForCurrentStream）
                     io.github.lwjlw.bilibtr.recon.probes.BufferTuneProbe.reassertForCurrentStream();
-                    if (bytes > 0) {
-                        String json = buildJson(bps);
-                        // 界面走回环 TCP 拿数据（provider 那条路被软件包可见性挡住，
-                        // 不再每次白调一次 —— 见 ConfigServer / HANDOVER §7「阶段 D 关键决定」）
-                        ConfigServer.setStats(json);
-                    }
+                    // ★ 2026-12-02 修：原先这里是 `if (bytes > 0)`。
+                    //   `LocalProxy.totalBytes()` 是**进程内**静态计数器，
+                    //   而 ConfigServer 现在每个进程都能绑上端口，
+                    //   于是没在播放的进程（:pushservice / :download / :web）
+                    //   它的 bytes 永远是 0 → 一次都不推 → 界面连上"对的端口"
+                    //   也可能因为连到空闲进程而永远看不到数据。
+                    //   改成**无条件推**：数据本身会带上 bytes/requests，
+                    //   界面侧用 /pid 挑选真正在播放的进程，见 ConfigClient.pickPort()。
+                    String json = buildJson(bps);
+                    ConfigServer.setStats(json);
                 } catch (InterruptedException ie) {
                     return;
                 } catch (Throwable err) {
